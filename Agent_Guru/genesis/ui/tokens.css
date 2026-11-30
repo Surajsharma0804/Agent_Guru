@@ -151,7 +151,13 @@ details.log summary { cursor: pointer; color: var(--text-dim); }
   border-bottom: 2px solid transparent; }
 .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
 .talk { display: grid; grid-template-columns: minmax(180px, 240px) minmax(0, 1fr); gap: var(--space-6); }
-@media (max-width: 860px) { .talk { grid-template-columns: 1fr; } }
+/* At the WCAG reflow width (320 px) minmax(auto, 1fr) becomes a problem:
+   auto resolves to the min-content width of the grid items, and the Send
+   button plus the textarea's intrinsic width push that past the viewport.
+   Linux headless Chrome measures the overflow on documentElement even with
+   overflow-x: hidden on body; Windows Edge does not.  minmax(0, 1fr) lets
+   the track shrink the same way the two-column layout's second column does. */
+@media (max-width: 860px) { .talk { grid-template-columns: minmax(0, 1fr); } }
 .orb-wrap { text-align: center; }
 .orb { width: 160px; height: 160px; margin: 0 auto var(--space-3); border-radius: 50%; border: 2px solid var(--node-dim);
   background: radial-gradient(circle at 50% 45%, var(--line-strong), var(--bg) 70%);
