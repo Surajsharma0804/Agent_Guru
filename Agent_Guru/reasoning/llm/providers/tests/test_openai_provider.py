@@ -236,6 +236,22 @@ class TestGeneration:
 # ============================================================================
 
 
+def _mock_request() -> Mock:
+    # openai >= 3.60 strips SENSITIVE_HEADERS from exception requests via
+    # `name in request.headers`, so a bare Mock raises TypeError.
+    return Mock(headers={})
+
+
+def _mock_response(status_code: int = 429) -> Mock:
+    return Mock(
+        request=_mock_request(),
+        headers={},
+        history=[],
+        next_request=None,
+        status_code=status_code,
+    )
+
+
 class TestErrorHandling:
     """Test error handling and retries."""
 
@@ -246,7 +262,11 @@ class TestErrorHandling:
         provider.client.chat = Mock()
         provider.client.chat.completions = Mock()
         provider.client.chat.completions.create = AsyncMock(
-            side_effect=RateLimitError("Rate limit exceeded", response=Mock(), body=None)
+            side_effect=RateLimitError(
+                "Rate limit exceeded",
+                response=_mock_response(),
+                body=None,
+            )
         )
 
         with pytest.raises(RuntimeError, match="OpenAI rate limit exceeded"):
@@ -262,7 +282,7 @@ class TestErrorHandling:
         provider.client.chat = Mock()
         provider.client.chat.completions = Mock()
         provider.client.chat.completions.create = AsyncMock(
-            side_effect=APIConnectionError(request=Mock())
+            side_effect=APIConnectionError(request=_mock_request())
         )
 
         with pytest.raises(RuntimeError, match="OpenAI connection error"):
@@ -275,7 +295,7 @@ class TestErrorHandling:
         provider.client.chat = Mock()
         provider.client.chat.completions = Mock()
         provider.client.chat.completions.create = AsyncMock(
-            side_effect=APITimeoutError(request=Mock())
+            side_effect=APITimeoutError(request=_mock_request())
         )
 
         with pytest.raises(TimeoutError, match="OpenAI request timeout"):
@@ -288,7 +308,7 @@ class TestErrorHandling:
         provider.client.chat = Mock()
         provider.client.chat.completions = Mock()
         provider.client.chat.completions.create = AsyncMock(
-            side_effect=APIError("API error", request=Mock(), body=None)
+            side_effect=APIError("API error", request=_mock_request(), body=None)
         )
 
         with pytest.raises(RuntimeError, match="OpenAI API error"):
@@ -316,8 +336,8 @@ class TestErrorHandling:
         provider.client.chat.completions = Mock()
         provider.client.chat.completions.create = AsyncMock(
             side_effect=[
-                APIConnectionError(request=Mock()),
-                APIConnectionError(request=Mock()),
+                APIConnectionError(request=_mock_request()),
+                APIConnectionError(request=_mock_request()),
                 mock_completion,
             ]
         )
@@ -350,7 +370,7 @@ class TestCircuitBreaker:
         provider.client.chat = Mock()
         provider.client.chat.completions = Mock()
         provider.client.chat.completions.create = AsyncMock(
-            side_effect=APIConnectionError(request=Mock())
+            side_effect=APIConnectionError(request=_mock_request())
         )
 
         # First failure
