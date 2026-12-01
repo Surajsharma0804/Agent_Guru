@@ -155,11 +155,7 @@ def _build_dataset(dataset_dir: str, val_split: float, seed: int) -> tuple[objec
                 img = _cv2.resize(img, (112, 112))
                 rgb = img[:, :, ::-1].copy()
             else:
-                import numpy as np
-
                 rgb = np.zeros((112, 112, 3), dtype=np.uint8)
-
-            import numpy as np
 
             tensor = torch.from_numpy(rgb.astype(np.float32).transpose(2, 0, 1) / 127.5 - 1.0)
             return tensor, label
