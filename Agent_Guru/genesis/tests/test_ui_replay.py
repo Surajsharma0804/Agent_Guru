@@ -232,7 +232,14 @@ def workspace_page(engine):
 def test_the_orb_shows_the_state_the_server_reports(workspace_page, state):
     fake, page, errors = workspace_page
     fake.state["orb"] = state
-    wait_until(page, f"document.getElementById('orb').dataset.state === '{state}'")
+    # workspace.html starts #orb with data-state="idle" and no aria-label, so
+    # for state="idle" waiting on dataset.state alone could pass before the
+    # first /api/workspace poll ran drawTalk() and set aria-label.
+    wait_until(
+        page,
+        f"document.getElementById('orb').dataset.state === '{state}' && "
+        "document.getElementById('orb').hasAttribute('aria-label')",
+    )
     assert page.get_attribute("#orb", "aria-label") and errors == []  # nosec B101
 
 
