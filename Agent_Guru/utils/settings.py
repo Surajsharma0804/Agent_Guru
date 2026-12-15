@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Container
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -146,6 +147,34 @@ class SettingsReport:
     overridden: list[str] = field(default_factory=list)
     refused: dict[str, str] = field(default_factory=dict)
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class PrivacyFlag:
+    """Configuration for the running session, including the source of an override."""
+
+    enabled: bool
+    from_environment: bool
+
+
+def privacy_flags(
+    *, applied: Container[str] = (), saved: dict[str, object] | None = None,
+) -> dict[str, PrivacyFlag]:
+    """Resolve the three opt-out settings with the same precedence as startup.
+
+    Startup has already copied validated file values into the environment.
+    A standalone workspace can instead supply the file values directly.
+    """
+    flags = {}
+    for key in ("AGENT_GURU_LEARN_FACTS", "AGENT_GURU_TRACES", "AGENT_GURU_RESEARCH"):
+        raw = os.environ.get(key)
+        if raw is None:
+            value = saved.get(key) if saved else None
+            enabled = value if isinstance(value, bool) else True
+        else:
+            enabled = raw.strip().lower() not in {"0", "false", "no", "off"}
+        flags[key] = PrivacyFlag(enabled, raw is not None and key not in applied)
+    return flags
 
 
 def _as_env_value(name: str, value: object) -> str:

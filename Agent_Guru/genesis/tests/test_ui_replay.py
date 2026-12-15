@@ -475,6 +475,50 @@ def test_reduced_motion_draws_a_still_picture(tmp_path, engine):
 
 
 @pytest.mark.timeout(60)
+def test_privacy_controls_show_runtime_values_and_overrides(engine, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from Agent_Guru.integration.events import EventBus
+    from Agent_Guru.integration.workspace import Workspace
+    from Agent_Guru.security import vault
+    from Agent_Guru.utils import commands
+
+    path = tmp_path / "settings.toml"
+    path.write_text("AGENT_GURU_TRACES = false\nAGENT_GURU_RESEARCH = true\n", encoding="utf-8")
+    monkeypatch.setattr(commands, "_settings_file", lambda: path)
+    monkeypatch.setattr(vault, "names", list)
+    monkeypatch.delenv("AGENT_GURU_LEARN_FACTS", raising=False)
+    monkeypatch.delenv("AGENT_GURU_TRACES", raising=False)
+    monkeypatch.setenv("AGENT_GURU_RESEARCH", "off")
+    routes = FakeOrb().routes()
+    real = Workspace(SimpleNamespace(events=EventBus()), None)
+    routes[("GET", "/api/settings")] = real.settings
+    routes[("POST", "/api/setting")] = real.set_setting
+    server = GenesisServer(routes)
+    page = engine.new_page()
+    try:
+        page.goto(server.start().replace("/#t=", "/workspace.html#t="))
+        page.click("#t-studio")
+        learn = page.locator('[data-key="AGENT_GURU_LEARN_FACTS"]')
+        assert learn.is_checked(timeout=5000)
+        assert not page.locator('[data-key="AGENT_GURU_TRACES"]').is_checked()
+        research = page.locator('[data-key="AGENT_GURU_RESEARCH"]')
+        assert not research.is_checked()
+        assert "environment" in research.locator("..").inner_text().lower()
+        learn.uncheck()
+        page.get_by_text("Saved off", exact=False).first.wait_for(timeout=5000)
+        assert "On Now, Saved Off" in learn.locator("..").inner_text()
+        assert not learn.is_checked()
+        assert "AGENT_GURU_LEARN_FACTS = false" in path.read_text(encoding="utf-8")
+        learn.check()
+        page.get_by_text("Saved off", exact=False).first.wait_for(state="hidden", timeout=5000)
+        assert "AGENT_GURU_LEARN_FACTS = true" in path.read_text(encoding="utf-8")
+    finally:
+        page.close()
+        server.stop()
+
+
+@pytest.mark.timeout(60)
 def test_the_studio_shows_and_saves_the_owners_name(workspace_page):
     fake, page, errors = workspace_page
     page.click("#t-studio")

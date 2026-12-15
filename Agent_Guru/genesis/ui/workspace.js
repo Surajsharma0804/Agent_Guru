@@ -136,7 +136,18 @@
       j.controls.forEach(function (c) {
         if (!groups[c.group]) { groups[c.group] = el("div", { class: "panel" }); groups[c.group].appendChild(el("h3", {}, c.group)); box.appendChild(groups[c.group]); }
         var row = el("label", { class: "tier" });
-        row.appendChild(el("span", {}, c.label));
+        var label = el("span", {}, c.label);
+        row.appendChild(label);
+        function showActive() {
+          if (c.saved_value === undefined) return;
+          var details = [t(c.value ? "ws.active.on" : "ws.active.off")];
+          if (c.from_environment) details.push(t("ws.environment"));
+          if (typeof c.saved_value === "boolean" && c.saved_value !== c.value) {
+            details.push(t(c.saved_value ? "ws.saved.on" : "ws.saved.off"));
+          }
+          label.textContent = c.label + " (" + details.join(", ") + ")";
+        }
+        showActive();
         var input;
         if (c.control === "flag") { input = el("input", { type: "checkbox" }); input.checked = !!c.value; }
         else if (c.control === "choice") {
@@ -146,8 +157,24 @@
         } else { input = el("input", { type: c.control === "number" ? "number" : "text", value: c.value === null || c.value === undefined ? "" : c.value }); }
         input.dataset.key = c.key;
         input.addEventListener("change", function () {
-          api("POST", "/api/setting", { key: c.key, value: c.control === "flag" ? input.checked : input.value }).then(function (r) {
-            say(r.error || t("ws.saved"));
+          var value = c.control === "flag" ? input.checked : input.value;
+          if (c.saved_value !== undefined) input.disabled = true;
+          api("POST", "/api/setting", { key: c.key, value: value }).then(function (r) {
+            if (r.error || r._status !== 200) {
+              if (c.saved_value !== undefined) input.checked = !value;
+              say(r.error || t("ws.save.failed"));
+              return;
+            }
+            if (c.saved_value !== undefined) c.saved_value = value;
+            say(t("ws.saved"));
+          }).catch(function () {
+            if (c.saved_value !== undefined) input.checked = !value;
+            say(t("ws.save.failed"));
+          }).finally(function () {
+            if (c.saved_value !== undefined) {
+              input.disabled = false;
+              showActive();
+            }
           });
         });
         row.appendChild(input);

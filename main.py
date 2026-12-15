@@ -76,14 +76,15 @@ logger = logging.getLogger("guru.main")
 # Before anything reads its settings: settings.toml in the data folder fills in
 # the environment variables every module reads; a variable already set wins.
 from Agent_Guru.utils.path_utils import app_data_dir as _app_data_dir  # noqa: E402
-from Agent_Guru.utils.settings import apply_settings_file  # noqa: E402
+from Agent_Guru.utils.settings import apply_settings_file, privacy_flags  # noqa: E402
 
-apply_settings_file(_app_data_dir("settings.toml"))
+_settings_report = apply_settings_file(_app_data_dir("settings.toml"))
 # Credentials the owner keeps encrypted (`python -m Agent_Guru vault`) fill
 # the variables still unset; the environment and .env win.
 from Agent_Guru.security.vault import apply as _apply_vault  # noqa: E402
 
 _apply_vault()
+_PRIVACY = privacy_flags(applied=_settings_report.applied)
 
 # Startup timeout - prevents infinite hang if Ollama or Whisper download stalls
 _STARTUP_TIMEOUT_S = float(os.environ.get("AGENT_GURU_STARTUP_TIMEOUT", "120"))
@@ -272,7 +273,7 @@ def _load_trace_store():
     Off with AGENT_GURU_TRACES=0. Kept in turns.db beside memory.db, which
     already holds the same transcripts and replies.
     """
-    if os.environ.get("AGENT_GURU_TRACES", "1").strip().lower() in {"0", "false", "no", "off"}:
+    if not _PRIVACY["AGENT_GURU_TRACES"].enabled:
         logger.info("Turn traces off (AGENT_GURU_TRACES)")
         return None
     try:
@@ -450,7 +451,7 @@ async def run() -> None:
     # The assistant's own research tools (web, documents, memory), served
     # in process through the same toolbox and policy as MCP servers. Off
     # with AGENT_GURU_RESEARCH=0.
-    if os.environ.get("AGENT_GURU_RESEARCH", "1").strip().lower() not in {"0", "false", "no", "off"}:
+    if _PRIVACY["AGENT_GURU_RESEARCH"].enabled:
         try:
             from Agent_Guru.integration.mcp_tools import install_mcp_policies
             from Agent_Guru.integration.research import ResearchTools, research_server
@@ -570,7 +571,7 @@ async def run() -> None:
     # Pending reminders are kept here between runs; one missed while the app
     # was off is said on the next start, with how late it is.
     reminder_store = app_data_dir("reminders.json")
-    learn_facts = os.environ.get("AGENT_GURU_LEARN_FACTS", "1").strip().lower() not in {"0", "false", "no", "off"}
+    learn_facts = _PRIVACY["AGENT_GURU_LEARN_FACTS"].enabled
 
     # --- Wire through IntegrationOrchestrator ---
     orch = IntegrationOrchestrator(
@@ -607,7 +608,7 @@ async def run() -> None:
         from Agent_Guru.integration import workspace as _workspace
 
         if _workspace.enabled():
-            _workspace.start(orch, asyncio.get_running_loop())
+            _workspace.start(orch, asyncio.get_running_loop(), privacy=_PRIVACY)
     except Exception as e:
         logger.warning("Local API unavailable (%s)", e)
     # Messages from the owner's Telegram chats, as typed turns; off unless

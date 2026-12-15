@@ -123,6 +123,63 @@ def test_turns_and_the_queue_come_from_events(workspace):
     assert workspace.state({})[1]["orb"] == "idle"  # nosec B101
 
 
+PRIVACY_KEYS = ("AGENT_GURU_LEARN_FACTS", "AGENT_GURU_TRACES", "AGENT_GURU_RESEARCH")
+
+
+@pytest.mark.parametrize("key", PRIVACY_KEYS)
+@pytest.mark.parametrize("scenario", [
+    (None, None, True), ("false", None, False), ("true", None, True),
+    ("true", " OFF ", False), ("false", "Yes", True), (None, "0", False),
+    ('"false"', None, True), ("0", None, True), ("false", "invalid", True), ("[", "no", False),
+])
+def test_workspace_reports_effective_privacy_flags(workspace, tmp_path, monkeypatch, key, scenario):
+    saved, override, expected = scenario
+    from Agent_Guru.utils import commands
+
+    path = tmp_path / "settings.toml"
+    monkeypatch.setattr(commands, "_settings_file", lambda: path)
+    monkeypatch.delenv(key, raising=False)
+    if saved is not None:
+        path.write_text(f"{key} = {saved}\n", encoding="utf-8")
+    if override is not None:
+        monkeypatch.setenv(key, override)
+    status, view = workspace.routes()[("GET", "/api/settings")]({})
+    assert status == 200
+    control = next(item for item in view["controls"] if item["key"] == key)
+    assert control["value"] is expected
+    assert control["from_environment"] is (override is not None)
+
+
+def test_privacy_changes_only_take_effect_after_restart(workspace, tmp_path, monkeypatch):
+    from Agent_Guru.utils import commands, settings
+
+    path = tmp_path / "settings.toml"
+    monkeypatch.setattr(commands, "_settings_file", lambda: path)
+    for key in PRIVACY_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    path.write_text("AGENT_GURU_TRACES = false\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_GURU_RESEARCH", "off")
+    with monkeypatch.context() as startup:
+        startup.setattr(settings.os, "environ", dict(settings.os.environ))
+        report = settings.apply_settings_file(path)
+        active = settings.privacy_flags(applied=report.applied)
+        running = ws.Workspace(workspace.orch, workspace.loop, privacy=active)
+        for key in PRIVACY_KEYS:
+            status, _ = post(running, "/api/setting", {"key": key, "value": key != "AGENT_GURU_LEARN_FACTS"})
+            assert status == 200
+        controls = running.settings({})[1]["controls"]
+        current = {c["key"]: (c["value"], c["from_environment"]) for c in controls if c["key"] in PRIVACY_KEYS}
+        assert current == {
+            "AGENT_GURU_LEARN_FACTS": (True, False),
+            "AGENT_GURU_TRACES": (False, False),
+            "AGENT_GURU_RESEARCH": (False, True),
+        }
+    controls = workspace.settings({})[1]["controls"]
+    assert {c["key"]: c["value"] for c in controls if c["key"] in PRIVACY_KEYS} == {
+        "AGENT_GURU_LEARN_FACTS": False, "AGENT_GURU_TRACES": True, "AGENT_GURU_RESEARCH": False,
+    }
+
+
 @pytest.mark.parametrize("item", ws.STUDIO, ids=lambda i: i["key"])
 def test_each_studio_control_round_trips_through_settings_toml(workspace, tmp_path, monkeypatch, item):
     from Agent_Guru.utils import commands

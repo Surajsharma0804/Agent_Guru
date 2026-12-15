@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from Agent_Guru.genesis.app import _expect
+from Agent_Guru.utils.settings import PrivacyFlag, privacy_flags
 
 SOURCE = "workspace"
 MAX_TEXT = 4000
@@ -102,7 +103,11 @@ class Orb:
 class Workspace:
     """The routes for one running assistant. Handlers run on server threads; the pipeline on its loop."""
 
-    def __init__(self, orchestrator: Any, loop: asyncio.AbstractEventLoop, genesis: Any = None) -> None:
+    def __init__(
+        self, orchestrator: Any, loop: asyncio.AbstractEventLoop, genesis: Any = None,
+        *, privacy: dict[str, PrivacyFlag] | None = None,
+    ) -> None:
+        self.privacy = privacy
         self.orch = orchestrator
         self.loop = loop
         self.genesis = genesis
@@ -166,12 +171,24 @@ class Workspace:
         from Agent_Guru.utils.commands import _settings_file
 
         path = _settings_file()
-        saved = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        try:
+            saved = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            saved = {}
+        active = self.privacy if self.privacy is not None else privacy_flags(saved=saved)
         names = set(vault.names())
         controls = []
         for item in STUDIO:
             key = item["key"]
-            controls.append({**item, "value": saved.get(key), "from_environment": key in os.environ and key not in saved})
+            value = saved.get(key)
+            if key in active:
+                flag = active[key]
+                controls.append({
+                    **item, "value": flag.enabled, "from_environment": flag.from_environment,
+                    "saved_value": value if isinstance(value, bool) else None,
+                })
+            else:
+                controls.append({**item, "value": value, "from_environment": key in os.environ and key not in saved})
         return 200, {"controls": controls, "credentials": {k: "set" if k in names or k in os.environ else "not set" for k in CLOUD_KEYS}}
 
     # --- acting ---------------------------------------------------------------
@@ -282,7 +299,9 @@ class Workspace:
         return routes
 
 
-def start(orchestrator: Any, loop: asyncio.AbstractEventLoop) -> Any:
+def start(
+    orchestrator: Any, loop: asyncio.AbstractEventLoop, *, privacy: dict[str, PrivacyFlag] | None = None,
+) -> Any:
     """Start the window's server and leave its URL for the launcher, readable by this account only."""
     from Agent_Guru.genesis.app import GenesisApp
     from Agent_Guru.genesis.layout import default_layout
@@ -290,7 +309,7 @@ def start(orchestrator: Any, loop: asyncio.AbstractEventLoop) -> Any:
 
     root = os.environ.get("AGENT_GURU_INSTALL_ROOT")
     genesis = GenesisApp(default_layout(Path(root))) if root else None
-    workspace = Workspace(orchestrator, loop, genesis)
+    workspace = Workspace(orchestrator, loop, genesis, privacy=privacy)
     server = GenesisServer(workspace.routes(), outlives_window=True)
     if genesis is not None:
         genesis.close = server.stop
