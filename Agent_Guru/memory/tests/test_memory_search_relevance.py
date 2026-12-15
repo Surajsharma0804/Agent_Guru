@@ -14,7 +14,10 @@ all-MiniLM-L6-v2 embedder (see RELEVANT_SIMILARITY in memory_manager.py).
 
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -37,6 +40,71 @@ def _at(similarity: float, axis: int = 1) -> list[float]:
 
 
 QUERY = _at(1.0)
+
+
+@pytest.fixture
+async def history(tmp_path, monkeypatch):
+    path = tmp_path / "history.db"
+    monkeypatch.setattr(MemoryManager, "_resolve_db_path", staticmethod(lambda: path))
+
+    async def embed(text: str) -> list[float]:
+        return QUERY
+
+    monkeypatch.setattr(memory_manager, "_embed_text_async", embed)
+    manager = MemoryManager(platform_override="windows")
+    try:
+        assert await manager.initialize()
+    finally:
+        await manager.shutdown()
+
+    # The newest timestamp was inserted first. Three rows tie for the last cache slot.
+    turns = [
+        ("latest", 501.125, QUERY),
+        ("first tie", 1.25, QUERY),
+        ("second tie", 1.25, QUERY),
+        ("last tie", 1.25, QUERY),
+        *((f"other {i}", i, _at(0)) for i in range(2, 500)),
+        ("backdated", 0.0, QUERY),
+    ]
+    with closing(sqlite3.connect(path)) as db:
+        db.executemany(
+            "INSERT INTO interactions (personality, user_message, ai_message, timestamp, embedding) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (profile, f"{profile} {message}", "ok", timestamp, json.dumps(vector))
+                for message, timestamp, vector in turns
+                for profile in ("GURU", "MAYA")
+            ],
+        )
+        db.commit()
+
+
+@pytest.mark.parametrize("profile", ["GURU", "MAYA"])
+async def test_restart_searches_the_latest_500_per_personality(history, profile):
+    manager = MemoryManager(platform_override="windows")
+    for _ in range(2):
+        try:
+            assert await manager.initialize()
+            matches = await manager.search("topic", personality=profile.lower())
+            assert [row["user_message"] for row in matches] == [f"{profile} last tie", f"{profile} latest"]
+            assert manager.interaction_count(profile) == 500
+            assert await manager.search("topic", personality="unknown") == []
+        finally:
+            await manager.shutdown()
+
+
+async def test_recall_keeps_older_turns_and_breaks_timestamp_ties_by_newest_id(history):
+    manager = MemoryManager(platform_override="windows")
+    try:
+        assert await manager.initialize()
+        rows = await manager.recall("GURU", limit=504)
+        assert len(rows) == 503
+        assert rows[0]["timestamp"] == 501.125
+        assert [row["user_message"] for row in rows[-4:]] == [
+            "GURU last tie", "GURU second tie", "GURU first tie", "GURU backdated",
+        ]
+    finally:
+        await manager.shutdown()
 
 
 @pytest.fixture

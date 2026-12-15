@@ -883,17 +883,19 @@ class MemoryManager:
         # rows we explicitly use the cheap stub (never the real embedder) so
         # a database with hundreds of old rows can't turn a warm-cache load
         # into a multi-minute startup stall. See _stub_embed()'s docstring.
+        loaded: dict[str, list[_Interaction]] = {p: [] for p in PERSONALITIES}
         for personality in PERSONALITIES:
             async with self._db.execute(
                 "SELECT personality, user_message, ai_message, timestamp, embedding "
                 "FROM interactions WHERE personality=? "
-                "ORDER BY timestamp ASC "
+                "ORDER BY timestamp DESC, id DESC "
                 "LIMIT 500",
                 (personality,),
             ) as cursor:
                 rows = await cursor.fetchall()
 
-            for row in rows:
+            # Select newest first, then retain chronological order for equal search scores.
+            for row in reversed(rows):
                 stored_embedding_json = row[4]
                 if stored_embedding_json:
                     try:
@@ -910,8 +912,10 @@ class MemoryManager:
                     timestamp=row[3],
                     embedding=embedding,
                 )
-                self._store[personality].append(interaction)
+                loaded[personality].append(interaction)
 
+        # Appending to the previous cache would duplicate results when a manager reopens.
+        self._store = loaded
         total = sum(len(v) for v in self._store.values())
         logger.info("Desktop: loaded %d interactions from SQLite cache", total)
 
@@ -983,7 +987,7 @@ class MemoryManager:
             async with self._db.execute(
                 "SELECT personality, user_message, ai_message, timestamp "
                 "FROM interactions WHERE personality=? "
-                "ORDER BY timestamp DESC LIMIT ?",
+                "ORDER BY timestamp DESC, id DESC LIMIT ?",
                 (personality, limit),
             ) as cursor:
                 rows = await cursor.fetchall()
