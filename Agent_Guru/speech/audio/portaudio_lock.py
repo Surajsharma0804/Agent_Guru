@@ -37,7 +37,9 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
+
+    from Agent_Guru.platform.features.reminders import Delivery
 
 # Re-entrant: a helper that plays audio may be called from code that already
 # holds the lock, and must not deadlock against itself.
@@ -62,6 +64,30 @@ def play_and_wait(samples: Any, samplerate: int) -> None:
     with _PORTAUDIO_LOCK:
         sd.play(samples, samplerate=samplerate)
         sd.wait()
+
+
+def play_notification(samples: Any, samplerate: int, allowed: Callable[[], bool]) -> Delivery:
+    """Use a private stream so another global play/stop cannot impersonate a receipt."""
+    from Agent_Guru.platform.features.reminders import Delivery
+
+    with _PORTAUDIO_LOCK:
+        submitted = False
+        try:
+            import sounddevice as sd
+
+            stream = sd.OutputStream(samplerate=samplerate, channels=1, dtype="float32")  # type: ignore[attr-defined]
+            try:
+                stream.start()
+                if not allowed():
+                    return Delivery.RETRYABLE_FAILURE
+                submitted = True
+                underflow = stream.write(samples)
+                stream.stop(ignore_errors=False)
+            finally:
+                stream.close(ignore_errors=False)
+        except Exception:
+            return Delivery.UNKNOWN if submitted else Delivery.RETRYABLE_FAILURE
+        return Delivery.DELIVERED if underflow is False else Delivery.UNKNOWN
 
 
 def reinitialise_if_idle() -> bool:

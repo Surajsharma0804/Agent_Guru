@@ -464,3 +464,149 @@ def test_without_mcp_configured_nothing_is_started_or_loaded():
         cwd=str(Path(__file__).resolve().parents[3]),
     ).stdout
     assert "LOADED []" in out, out[-500:]  # nosec B101
+
+
+async def test_local_provider_thread_blocks_unsafe_handoff(tmp_path):
+    import threading
+    from types import SimpleNamespace
+
+    from Agent_Guru.integration.orchestrator import IntegrationOrchestrator
+    from Agent_Guru.platform.features.reminders import Delivery, ReminderManager
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def finish():
+        started.set()
+        release.wait(10)
+        calls.append("effect")
+
+    async def provider(*_):
+        await asyncio.to_thread(finish)
+        return "confirmed", False, True
+
+    async def policy(_):
+        return True
+
+    store = tmp_path / "tasks.json"
+    config = ServerConfig(name="fake", command="", tools={"write": ToolRule(allow=True, risk=ToolRisk.LOW_RISK_WRITE)})
+    box = mcp_tools.MCPToolbox([config], policy_check=policy)
+    entry = box._servers["fake"]
+    entry.connection = mcp_tools.LocalConnection("fake", SimpleNamespace(call=provider))
+    await entry.connection.start(1)
+    entry.tools = {"write": {"name": "write", "inputSchema": {"type": "object", "properties": {}}}}
+    orch = object.__new__(IntegrationOrchestrator)
+    orch._reminder_mgr, orch._reminder_store, orch._toolbox, orch.speech_engine = None, store, box, None
+    manager = orch._reminders()
+    other = ReminderManager(lambda _: Delivery.DELIVERED, store)
+    try:
+        await manager.add_action("test", server="fake", tool="write", arguments={}, fire_at=time.time() - 1,
+                                 approved_by="owner", approval_expires_at=time.time() + 600)
+        assert await asyncio.to_thread(started.wait, 5)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(manager.shutdown(), 0.1)
+        await other.restore()
+        assert other.standby
+        release.set()
+        await asyncio.wait_for(manager.shutdown(), 5)
+        assert calls == ["effect"]
+        assert len(await other.restore()) == 1
+        assert not other.standby
+        assert other.list_reminders() == []
+    finally:
+        release.set()
+        await manager.shutdown()
+        await other.shutdown()
+        await box.close()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("change", ["none", "store", "owner", "expiry", "policy", "disabled", "cancelled", "shutdown"])
+async def test_scheduled_dispatch_revalidates_after_wait(tmp_path, queued, change, monkeypatch):
+    from types import SimpleNamespace
+
+    from Agent_Guru.integration.orchestrator import IntegrationOrchestrator
+
+    store = tmp_path / "schedule.json"
+    calls = []
+    writes = []
+    entered, resume = asyncio.Event(), asyncio.Event()
+    allowed = True
+
+    async def policy(_):
+        decision = allowed
+        entered.set()
+        await resume.wait()
+        return decision
+
+    async def provider(*_):
+        calls.append("local")
+        return "done", False, True
+
+    connection = MCPConnection("fake", "")
+
+    class Sink:
+        def write(self, data):
+            writes.append(data)
+            packet = json.loads(data)
+            assert set(packet["params"]) == {"name", "arguments"}
+            calls.append(packet["method"])
+            connection._pending[packet["id"]].set_result({"content": []})
+
+        async def drain(self):
+            pass
+
+    config = ServerConfig(name="fake", command="", tools={"count": ToolRule(allow=True, risk=ToolRisk.LOW_RISK_WRITE)})
+    box = mcp_tools.MCPToolbox([config], policy_check=policy)
+    entry = box._servers["fake"]
+    if queued:
+        connection._process = SimpleNamespace(stdin=Sink(), returncode=None)
+        entry.connection = connection
+        await connection._write_lock.acquire()
+        resume.set()
+    else:
+        entry.connection = mcp_tools.LocalConnection("fake", SimpleNamespace(call=provider))
+        await entry.connection.start(1)
+    entry.tools = {"count": {"name": "count", "inputSchema": {"type": "object", "properties": {}}}}
+    orch = object.__new__(IntegrationOrchestrator)
+    orch._reminder_mgr, orch._reminder_store, orch._toolbox, orch.speech_engine = None, store, box, None
+    manager = orch._reminders()
+    manager.set_audit(lambda *_: None)
+    try:
+        now = time.time()
+        task = await manager.add_action("synthetic", server="fake", tool="count", arguments={}, fire_at=now - 1,
+                                        approved_by="owner", approval_expires_at=now + 120)
+        timer = manager._tasks[task.reminder_id]
+        await asyncio.wait_for(entered.wait(), 5)
+        if queued:
+            async with asyncio.timeout(5):
+                while not connection._pending:
+                    await asyncio.sleep(0)
+        if change == "owner":
+            store.with_suffix(".lock").write_text(str(os.getppid()))
+        elif change == "store":
+            store.write_text("[]")
+        elif change == "expiry":
+            monkeypatch.setattr(time, "time", lambda: now + 121)
+        elif change == "policy":
+            allowed = False
+        elif change == "disabled":
+            assert manager.set_enabled(task.reminder_id, False)
+        elif change == "cancelled":
+            assert manager.cancel_reminder(task.reminder_id)
+        elif change == "shutdown":
+            manager.close()
+        if queued:
+            connection._write_lock.release()
+        resume.set()
+        await asyncio.wait_for(timer, 5)
+        assert calls == (["tools/call" if queued else "local"] if change == "none" else [])
+        if change != "none":
+            assert writes == []
+        if change == "store":
+            assert store.read_bytes() == b"[]"
+    finally:
+        await manager.shutdown()
+        connection._process = None
+        await box.close()

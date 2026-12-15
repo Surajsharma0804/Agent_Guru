@@ -3812,39 +3812,43 @@ class IntegrationOrchestrator:
     def _reminders(self) -> Any:
         """The one ReminderManager, made on first use, speaking through the speech engine."""
         if self._reminder_mgr is None:
-            from Agent_Guru.platform.features.reminders import ReminderManager
+            from Agent_Guru.platform.features.reminders import Delivery, ReminderManager
             self._reminder_mgr = ReminderManager(store_path=self._reminder_store)
             tts_eng = getattr(self.speech_engine, "tts_engine", None)
             if tts_eng and _can_play_audio():
-                def _speak_reminder(text: str) -> None:
-                    try:
-                        import numpy as np
-                        audio, sr = tts_eng.synthesize_to_array(text)
-                        tail = np.zeros(int(sr * 0.30), dtype=np.float32)
-                        padded = np.concatenate([audio.astype(np.float32), tail])
-                        # Under the PortAudio lock, like every other playback:
-                        # a reminder fires on its own timer thread, possibly
-                        # while the mic recovery path is running.
-                        from Agent_Guru.speech.audio.portaudio_lock import play_and_wait
+                def _speak_reminder(text: str) -> Delivery:
+                    import numpy as np
 
-                        play_and_wait(padded, sr)
-                    except Exception as _e:
-                        logger.exception("Reminder TTS failed")
+                    from Agent_Guru.speech.audio.portaudio_lock import play_notification
+
+                    if not text.strip():
+                        return Delivery.PERMANENT_FAILURE
+                    try:
+                        audio, sr = tts_eng.synthesize_to_array(text)
+                        samples = np.asarray(audio, dtype=np.float32)
+                        if (samples.ndim != 1 or not samples.size or not np.isfinite(samples).all()
+                                or not np.any(samples) or not np.isfinite(sr) or sr <= 0):
+                            return Delivery.RETRYABLE_FAILURE
+                        padded = np.concatenate([samples, np.zeros(int(sr * 0.30), dtype=np.float32)])
+                    except Exception:
+                        return Delivery.RETRYABLE_FAILURE
+                    return play_notification(padded, sr, self._reminder_mgr.playback_allowed)
+
                 self._reminder_mgr.set_speak_callback(_speak_reminder)
             # Checks and actions call tools the one way any tool is called,
             # so the policy is asked again at the moment each one runs.
-            self._reminder_mgr.set_tool_runner(self._run_scheduled_tool)
+            self._reminder_mgr.set_tool_runner(self._run_scheduled_tool, guarded=True)
             self._reminder_mgr.set_audit(self._audit_scheduled_run)
         return self._reminder_mgr
 
-    async def _run_scheduled_tool(self, server: str, tool: str, arguments: dict[str, Any]) -> Any:
+    async def _run_scheduled_tool(self, server: str, tool: str, arguments: dict[str, Any], *, dispatch: Any) -> Any:
         """A scheduled check's or action's tool call, through MCPToolbox.call."""
         if self._toolbox is None:
             from Agent_Guru.integration.mcp_tools import ToolCallResult
 
             return ToolCallResult(server=server, tool=tool, status=ActionStatus.FAILED, category="unavailable",
                                   error="no tools are configured")
-        return await self._toolbox.call(server, tool, arguments)
+        return await self._toolbox.call(server, tool, arguments, dispatch=dispatch)
 
     def _audit_scheduled_run(self, task_id: str, status: str, details: dict[str, Any]) -> None:
         self._audit_logger.log_event(
@@ -3853,8 +3857,13 @@ class IntegrationOrchestrator:
         )
         self.events.publish("task.ran", task_id=task_id, status=status, **{k: v for k, v in details.items() if k != "arguments"})
 
+    async def shutdown_scheduler(self) -> None:
+        """Quiesce scheduled work before closing the toolbox or speech engine."""
+        if self._reminder_mgr is not None:
+            await self._reminder_mgr.shutdown()
+
     def close_scheduler(self) -> None:
-        """Stop scheduled tasks and release the store's lock; called by main.py at shutdown."""
+        """Fence new work. The last active worker releases the store."""
         if self._reminder_mgr is not None:
             self._reminder_mgr.close()
 

@@ -389,6 +389,15 @@ async def _answer_follow_ups(
 # Main async startup
 # ---------------------------------------------------------------------------
 
+async def _stop_scheduled_tools(orch: Any) -> None:
+    """A scheduler worker may still need the toolbox or speech engine while draining."""
+    await orch.shutdown_scheduler()
+    try:
+        await orch.close_tools()
+    except Exception as e:
+        logger.warning("Closing MCP servers failed: %s", e)
+
+
 async def run() -> None:
     from Agent_Guru.integration import IntegrationOrchestrator, WakeWordEvent
     from Agent_Guru.speech.wake_word_manager import WakeWordManager, WakeWordManagerConfig
@@ -909,16 +918,7 @@ async def run() -> None:
             task.cancel()
         except Exception as e:
             logger.warning("Stopping the local API or Telegram failed: %s", e)
-    # MCP servers are child processes; each is ended with what it started.
-    try:
-        await orch.close_tools()
-    except Exception as e:
-        logger.warning("Closing MCP servers failed: %s", e)
-    # Scheduled tasks stop and the store's lock is let go, for the next start.
-    try:
-        orch.close_scheduler()
-    except Exception as e:
-        logger.warning("Stopping scheduled tasks failed: %s", e)
+    await _stop_scheduled_tools(orch)
 
     # Guard against IntegrationOrchestrator versions without sleep()
     if hasattr(orch, "sleep") and callable(orch.sleep):

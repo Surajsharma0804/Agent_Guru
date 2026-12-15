@@ -30,6 +30,18 @@ def _text(snapshot) -> str:
     return console.export_text()
 
 
+def test_retired_notification_is_not_a_scheduled_command(data, capsys):
+    from Agent_Guru.utils import commands
+
+    path = data("reminders.json")
+    path.write_text(json.dumps([{"message": "private receipt", "fired": True, "enabled": False,
+                                 "scheduler_lifecycle": {"notifications": {"once": {}}}}]))
+    before = path.read_bytes()
+    assert commands.tasks([]) == 0
+    assert capsys.readouterr().out.strip() == "Nothing is scheduled."
+    assert path.read_bytes() == before
+
+
 def test_turns_tasks_and_switches_are_shown(data):
     from Agent_Guru.integration.turn_trace import TurnRecord, TurnTraceStore
 

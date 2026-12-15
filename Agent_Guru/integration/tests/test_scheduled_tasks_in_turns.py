@@ -18,6 +18,7 @@ from Agent_Guru.integration.mcp_tools import ServerConfig, ToolRisk, ToolRule, i
 from Agent_Guru.integration.orchestrator import ActionStatus, IntegrationOrchestrator
 from Agent_Guru.integration.task_tools import TaskTools, tasks_server
 from Agent_Guru.llm.models import ToolCall
+from Agent_Guru.platform.features.reminders import Delivery
 from Agent_Guru.policy import PolicyEngine
 from Agent_Guru.policy.defaults import install_default_policies
 
@@ -71,7 +72,12 @@ async def setup(tmp_path):
         orch._start_tools()
         await orch._tools_starting
         said = []
-        orch._reminders().set_speak_callback(said.append)
+
+        def speak(text):
+            said.append(text)
+            return Delivery.DELIVERED
+
+        orch._reminders().set_speak_callback(speak)
         made.append(orch)
         return orch, model, said
 

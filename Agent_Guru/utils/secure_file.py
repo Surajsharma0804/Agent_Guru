@@ -29,16 +29,123 @@ Performance:
 from __future__ import annotations
 
 import contextlib
+import datetime
 import logging
 import os
 import stat
+import sys
 import tempfile
+import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
 #: Owner read/write only (0o600).
 OWNER_ONLY = stat.S_IRUSR | stat.S_IWUSR
+
+
+def _windows_user():
+    import win32api
+    import win32security
+
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+    try:
+        return win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+    finally:
+        token.Close()
+
+
+def _open_private(path: Path) -> int:
+    """Create evidence with restrictive access before writing any user data."""
+    if sys.platform != "win32":
+        return os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, OWNER_ONLY)
+
+    import msvcrt
+
+    import win32file  # type: ignore[import-untyped]
+    import win32security as sec
+
+    user = _windows_user()
+    acl = sec.ACL()
+    acl.AddAccessAllowedAce(sec.ACL_REVISION, win32file.FILE_ALL_ACCESS, user)
+    attrs = sec.SECURITY_ATTRIBUTES()
+    descriptor = attrs.SECURITY_DESCRIPTOR
+    descriptor.SetSecurityDescriptorOwner(user, False)
+    descriptor.SetSecurityDescriptorDacl(True, acl, False)
+    descriptor.SetSecurityDescriptorControl(sec.SE_DACL_PROTECTED, sec.SE_DACL_PROTECTED)
+    handle = win32file.CreateFile(str(path), win32file.GENERIC_WRITE, win32file.FILE_SHARE_READ,
+                                  attrs, win32file.CREATE_NEW, win32file.FILE_ATTRIBUTE_NORMAL, None)
+    fd = msvcrt.open_osfhandle(int(handle), os.O_WRONLY | os.O_BINARY)
+    handle.Detach()
+    return fd
+
+
+def _verify_private(path: Path, original: os.stat_result) -> None:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, original):
+        raise PermissionError
+    if sys.platform != "win32":
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != OWNER_ONLY:
+            raise PermissionError
+        return
+
+    import win32file
+    import win32security as sec
+
+    user = _windows_user()
+    sd = sec.GetNamedSecurityInfo(str(path), sec.SE_FILE_OBJECT,
+                                  sec.OWNER_SECURITY_INFORMATION | sec.DACL_SECURITY_INFORMATION)
+    acl = sd.GetSecurityDescriptorDacl()
+    if (sd.GetSecurityDescriptorOwner() != user or not sd.GetSecurityDescriptorControl()[0] & sec.SE_DACL_PROTECTED
+            or acl is None or acl.GetAceCount() != 1):
+        raise PermissionError
+    (kind, flags), mask, principal = acl.GetAce(0)
+    if kind != sec.ACCESS_ALLOWED_ACE_TYPE or flags or principal != user or mask != win32file.FILE_ALL_ACCESS:
+        raise PermissionError
+
+
+def preserve_recovery_bytes(path: Path, data: bytes, *, before_publish: Callable[[], None]) -> Path:
+    """Publish a verified copy without replacing existing evidence or the source."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = _open_private(tmp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            original = os.fstat(fd)
+            _verify_private(tmp, original)
+            if handle.write(data) != len(data):
+                raise OSError
+            handle.flush()
+            os.fsync(fd)
+        _verify_private(tmp, original)
+        if tmp.read_bytes() != data:
+            raise OSError
+        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        while True:
+            target = path.with_name(f"{path.stem}.recovery.{stamp}.{uuid.uuid4().hex}{path.suffix}")
+            before_publish()
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                continue
+            break
+        _verify_private(target, original)
+        if target.read_bytes() != data:
+            raise OSError
+        if sys.platform != "win32":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        return target
+    finally:
+        # The published link is permanent, even if final verification failed.
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def restrict_file_permissions(path: Path) -> None:
@@ -92,7 +199,7 @@ def restrict_dir_permissions(path: Path) -> None:
         )
 
 
-def secure_write_bytes(path: Path, data: bytes) -> None:
+def secure_write_bytes(path: Path, data: bytes, *, before_replace: Callable[[Path], None] | None = None) -> None:
     """Atomically write *data* to *path*, owner-only from the first byte.
 
     Why both properties matter together:
@@ -117,6 +224,9 @@ def secure_write_bytes(path: Path, data: bytes) -> None:
     readers never observe a torn file; it does not guarantee the rename itself
     survives a power loss on every filesystem.
 
+    If supplied, before_replace receives the prepared temporary path just
+    before publication. Raising aborts the replacement and cleans up the file.
+
     Raises:
         OSError: if the file cannot be written or replaced.
 
@@ -132,6 +242,8 @@ def secure_write_bytes(path: Path, data: bytes) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         restrict_file_permissions(tmp)
+        if before_replace is not None:
+            before_replace(tmp)
         os.replace(tmp, path)
         replaced = True
     finally:

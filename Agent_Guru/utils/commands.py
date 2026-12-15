@@ -317,6 +317,7 @@ def tasks(argv: list[str]) -> int:
     items = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
     if isinstance(items, dict):
         items = items.get("reminders") or list(items.values())
+    items = [item for item in items if not item.get("fired")]
     if not items:
         print("Nothing is scheduled.")  # noqa: T201
         return 0

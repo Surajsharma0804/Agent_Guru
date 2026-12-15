@@ -37,6 +37,25 @@ def _run(script: str) -> tuple[subprocess.CompletedProcess[str], float]:
     return done, time.monotonic() - started
 
 
+def test_toolbox_close_waits_for_scheduler_shutdown():
+    done, _ = _run("""
+import asyncio
+import main
+
+class Orchestrator:
+    async def shutdown_scheduler(self):
+        await asyncio.sleep(0)
+        print("scheduler stopped")
+
+    async def close_tools(self):
+        print("tools stopped")
+
+asyncio.run(main._stop_scheduled_tools(Orchestrator()))
+""")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.index("scheduler stopped") < done.stdout.index("tools stopped")
+
+
 def test_a_lingering_thread_does_not_keep_the_process_alive():
     done, _ = _run(_LINGERING)
     # Exited from the helper (no "returned"), well before the thread's 60 s.

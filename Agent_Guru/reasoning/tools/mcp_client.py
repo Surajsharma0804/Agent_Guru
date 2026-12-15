@@ -34,7 +34,11 @@ import shutil
 import signal
 import sys
 from collections import deque
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +62,14 @@ _BASE_ENV = frozenset({
     "PROGRAMFILES", "PROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
     "HOME", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "SHELL", "TERM",
 })
+
+
+@dataclass
+class ScheduledSubmission:
+    """Share the submission boundary with cancellation and timeout handling."""
+
+    validate: Callable[[], Awaitable[None]]
+    started: bool = False
 
 
 class MCPError(Exception):
@@ -208,7 +220,8 @@ class MCPConnection:
         self.server_info = result if isinstance(result, dict) else {}
         return self.server_info
 
-    async def request(self, method: str, params: dict[str, Any] | None, *, timeout: float) -> Any:
+    async def request(self, method: str, params: dict[str, Any] | None, *, timeout: float,
+                      before_submit: ScheduledSubmission | None = None) -> Any:
         """Send one request and return its result; raises MCPError, TimeoutError or CancelledError.
 
         On a timeout or cancellation the server is told the request is
@@ -221,10 +234,11 @@ class MCPConnection:
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
+            await self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}},
+                             before_submit=before_submit)
             return await asyncio.wait_for(future, timeout)
         except (TimeoutError, asyncio.CancelledError):
-            if self.running:
+            if self.running and (before_submit is None or before_submit.started):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
                         self.notify("notifications/cancelled", {"requestId": request_id, "reason": "timed out or cancelled"}),
@@ -237,12 +251,20 @@ class MCPConnection:
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         await self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
-    async def _send(self, message: dict[str, Any]) -> None:
+    async def _send(self, message: dict[str, Any], *,
+                    before_submit: ScheduledSubmission | None = None) -> None:
         process = self._process
         if process is None or process.stdin is None:
             raise ServerUnavailable(f"{self.name} is not running")
         line = json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
         async with self._write_lock:
+            if before_submit is not None:
+                if process is not self._process:
+                    raise ServerUnavailable(f"{self.name} changed while queued")
+                await before_submit.validate()
+                if process is not self._process or not self.running:
+                    raise ServerUnavailable(f"{self.name} changed during authorization")
+                before_submit.started = True
             try:
                 process.stdin.write(line)
                 await process.stdin.drain()

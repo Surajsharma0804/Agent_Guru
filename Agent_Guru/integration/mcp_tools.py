@@ -65,6 +65,7 @@ from Agent_Guru.reasoning.tools.mcp_client import (
     MCPError,
     RemoteError,
     ResponseTooLarge,
+    ScheduledSubmission,
     ServerUnavailable,
 )
 from Agent_Guru.reasoning.tools.mcp_schema import UnsupportedSchema, check_schema, validate
@@ -154,16 +155,33 @@ class LocalConnection:
         self.running = True
         return {"serverInfo": {"name": self.name, "version": "local"}}
 
-    async def request(self, method: str, params: dict[str, Any] | None, *, timeout: float) -> Any:
+    async def request(self, method: str, params: dict[str, Any] | None, *, timeout: float,
+                      before_submit: ScheduledSubmission | None = None) -> Any:
         if not self.running:
             raise ServerUnavailable(f"{self.name} is not running")
         if method == "tools/list":
             return {"tools": self._provider.tool_list()}
         if method == "tools/call":
             params = params or {}
-            answer = await asyncio.wait_for(
-                self._provider.call(params.get("name"), params.get("arguments") or {}), timeout,
-            )
+
+            if before_submit is None:
+                answer = await asyncio.wait_for(
+                    self._provider.call(params.get("name"), params.get("arguments") or {}), timeout,
+                )
+            else:
+                async def invoke() -> Any:
+                    await before_submit.validate()
+                    before_submit.started = True
+                    return await self._provider.call(params.get("name"), params.get("arguments") or {})
+
+                provider = asyncio.create_task(invoke())
+                try:
+                    answer = await asyncio.wait_for(asyncio.shield(provider), timeout)
+                finally:
+                    # The scheduler retains the submitted task until it quiesces.
+                    # Before submission the guard is revocable and no call is owed.
+                    if not before_submit.started and not provider.done():
+                        provider.cancel()
             text, is_error = answer[0], answer[1]
             # A third value, True, says the provider read back the change it
             # made (the scheduler finding the task it just stored).
@@ -484,6 +502,10 @@ class _Server:
             self.tools = None
 
 
+class _DispatchDenied(Exception):
+    """The final policy or scheduled approval check did not permit submission."""
+
+
 class MCPToolbox:
     """The configured MCP servers and the one way their tools are called.
 
@@ -592,6 +614,7 @@ class MCPToolbox:
         arguments: dict[str, Any] | None = None,
         *,
         stages: list[StageTiming] | None = None,
+        dispatch: Callable[..., bool] | None = None,
     ) -> ToolCallResult:
         """Call one tool, after every check in the module docstring; never raises except CancelledError."""
         request_id = uuid.uuid4().hex[:12]
@@ -640,7 +663,20 @@ class MCPToolbox:
                 result.category = "sensitive_path"
                 result.error = f"{secret[0][0]} holds {secret[0][1]}; tools may not touch it"
                 return result
-            await self._run(connection, entry, tool=tool, arguments=arguments, risk=risk, result=result)
+
+            async def before_submit() -> None:
+                # A queued request may have waited through a change of policy or ownership.
+                if (not await self._policy_check(described.action) or entry.connection is not connection
+                        or not connection.running or entry.tools is None or entry.tools.get(tool) is not raw
+                        or entry.config.tools.get(tool) != ToolRule(allow=True, risk=risk)
+                        or dispatch is None or not dispatch(server, tool, arguments, read_only=risk == ToolRisk.READ_ONLY)):
+                    raise _DispatchDenied
+
+            try:
+                await self._run(connection, entry, tool=tool, arguments=arguments, risk=risk, result=result,
+                                before_submit=ScheduledSubmission(before_submit) if dispatch is not None else None)
+            except _DispatchDenied:
+                result.status, result.category = ActionStatus.DENIED, "denied_by_policy"
             return result
         except asyncio.CancelledError:
             if result.category != "cancelled":
@@ -659,11 +695,20 @@ class MCPToolbox:
         arguments: dict[str, Any],
         risk: ToolRisk,
         result: ToolCallResult,
+        before_submit: ScheduledSubmission | None = None,
     ) -> None:
         changes_things = risk in _CHANGES_THINGS
         try:
-            raw = await connection.request("tools/call", {"name": tool, "arguments": arguments}, timeout=entry.config.timeout)
+            params = {"name": tool, "arguments": arguments}
+            if before_submit is None:
+                raw = await connection.request("tools/call", params, timeout=entry.config.timeout)
+            else:
+                raw = await connection.request("tools/call", params, timeout=entry.config.timeout,
+                                               before_submit=before_submit)
         except TimeoutError:
+            if before_submit is not None and not before_submit.started:
+                result.status, result.category = ActionStatus.FAILED, "timeout"
+                return
             # A hung server answers nothing else either; it is ended and
             # started again on the next call.
             await entry.close()
@@ -672,6 +717,9 @@ class MCPToolbox:
             result.status = ActionStatus.UNVERIFIED if changes_things else ActionStatus.FAILED
             return
         except asyncio.CancelledError:
+            if before_submit is not None and not before_submit.started:
+                # No request reached this shared server. Leave unrelated calls running.
+                raise
             # The request was sent: a tool that changes things may have
             # done so already, so it is not reported as not done.
             result.category = "cancelled"

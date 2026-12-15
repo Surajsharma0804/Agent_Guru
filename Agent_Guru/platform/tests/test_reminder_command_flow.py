@@ -91,11 +91,16 @@ async def test_scheduler_gets_the_exact_delay(transcript, reply, seconds):
 
 
 async def test_short_timer_fires_on_time():
-    from Agent_Guru.platform.features.reminders import ReminderManager, parse_reminder_from_transcript
+    from Agent_Guru.platform.features.reminders import Delivery, ReminderManager, parse_reminder_from_transcript
 
     fired = []
     manager = ReminderManager()
-    manager.set_speak_callback(lambda text: fired.append((time.perf_counter(), text)))
+
+    def speak(text):
+        fired.append((time.perf_counter(), text))
+        return Delivery.DELIVERED
+
+    manager.set_speak_callback(speak)
     params = parse_reminder_from_transcript("set a timer for 2 seconds")
     started = time.perf_counter()
     await manager.set_reminder(params["message"], seconds=params["seconds"])

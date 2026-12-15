@@ -22,14 +22,12 @@ import sys
 import threading
 import time
 import types
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
+import pytest
 
 from Agent_Guru.speech.audio import portaudio_lock
-
-if TYPE_CHECKING:
-    import pytest
 
 
 def _another_thread_could_reinitialise() -> bool:
@@ -225,6 +223,68 @@ class TestMicrophoneRecoveryPath:
         capture.failing_since = 1.0
         assert capture._try_reopen_sounddevice() is False
         assert capture.no_audio_library is False and capture.failing_since == 1.0 and capture.reopen_attempts == 1
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("synthesis", "retryable_failure"), ("invalid", "retryable_failure"), ("open", "retryable_failure"),
+    ("write", "delivery_unknown"), ("underflow", "delivery_unknown"), ("stop", "delivery_unknown"),
+    ("close", "delivery_unknown"), ("none", "delivered"), ("revoked", "retryable_failure"),
+])
+async def test_scheduled_speech_receipt_matches_stream_completion(monkeypatch, failure, expected):
+    from Agent_Guru.integration.orchestrator import IntegrationOrchestrator
+
+    sd = _install(monkeypatch)
+
+    class Stream:
+        def __init__(self, **kwargs):
+            sd._record("open")
+            if failure == "open":
+                raise OSError
+
+        def start(self):
+            sd._record("start")
+
+        def write(self, data):
+            sd._record("write")
+            assert len(data) == 130
+            if failure == "write":
+                raise OSError
+            return failure == "underflow"
+
+        def stop(self, *, ignore_errors):
+            sd._record("stop")
+            assert not ignore_errors
+            if failure == "stop":
+                raise OSError
+
+        def close(self, *, ignore_errors):
+            sd._record("close")
+            assert not ignore_errors
+            if failure == "close":
+                raise OSError
+
+    def synthesize(_):
+        if failure == "synthesis":
+            raise OSError
+        return (np.array([np.nan]) if failure == "invalid" else np.ones(100)), 100
+
+    monkeypatch.setattr(sd, "OutputStream", Stream, raising=False)
+    orch = IntegrationOrchestrator(*([None] * 12))
+    orch.speech_engine = types.SimpleNamespace(tts_engine=types.SimpleNamespace(synthesize_to_array=synthesize))
+    manager = orch._reminders()
+    if failure == "revoked":
+        manager.close()
+    try:
+        receipt = await asyncio.to_thread(manager._speak, "synthetic")
+        assert receipt.value == expected
+        assert sd.exposed_calls() == []
+        calls = [name for name, _ in sd.calls]
+        if failure == "none":
+            assert calls == ["open", "start", "write", "stop", "close"]
+        if failure in ("synthesis", "invalid", "open", "revoked"):
+            assert "write" not in calls
+    finally:
+        await manager.shutdown()
 
 
 class TestEveryPortAudioUserHoldsTheLock:

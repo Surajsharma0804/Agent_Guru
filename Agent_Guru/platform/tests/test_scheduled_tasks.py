@@ -22,6 +22,7 @@ from Agent_Guru.platform.features import reminders
 from Agent_Guru.platform.features.reminders import (
     ACTION_GRACE_S,
     MIN_CHECK_INTERVAL_S,
+    Delivery,
     ReminderManager,
     action_fingerprint,
 )
@@ -49,7 +50,12 @@ def store(tmp_path):
 
 def _manager(store, runner=None):
     said, audited = [], []
-    manager = ReminderManager(speak_callback=said.append, store_path=store)
+
+    def speak(text):
+        said.append(text)
+        return Delivery.DELIVERED
+
+    manager = ReminderManager(speak_callback=speak, store_path=store)
     manager.set_tool_runner(runner or Runner())
     manager.set_audit(lambda task_id, status, details: audited.append((task_id, status, details)))
     manager.said, manager.audited = said, audited
@@ -66,6 +72,184 @@ async def _action(manager, *, fire_in=0.05, expires_in=3600.0, arguments=None, e
         fire_at=time.time() + fire_in, approved_by="owner", approval_expires_at=time.time() + expires_in,
         every_s=every_s,
     )
+
+
+@pytest.mark.parametrize("result", ["failed", "unverified", "unexpected", "success"])
+async def test_recurring_action_completion_and_notice_share_one_snapshot(store, result):
+    runner = Runner(status=result)
+    manager = ReminderManager(store_path=store)
+    manager.set_tool_runner(runner)
+    task = await _action(manager, every_s=600, fire_in=-1)
+    snapshots = []
+
+    async def callback(_):
+        snapshots.append(_kept(store)[task.reminder_id])
+        return Delivery.UNKNOWN
+
+    manager.set_speak_callback(callback)
+    await manager._tasks[task.reminder_id]
+    await manager.shutdown()
+    row, = snapshots
+    run, = row["runs"]
+    assert run["status"] == ("unverified" if result == "unexpected" else result)
+    assert row["fire_at"] == task.fire_at + 600
+    assert row["running"] is None
+    assert row["scheduler_lifecycle"]["notifications"][run["occurrence_id"]]["state"] == "attempting"
+    successor = _manager(store, runner)
+    try:
+        await successor.restore()
+        assert len(runner.calls) == 1
+        assert successor.said == []
+    finally:
+        await successor.shutdown()
+
+
+async def test_changed_check_keeps_notice_and_no_backlog_cap(store):
+    manager = ReminderManager(store_path=store)
+    runner = Runner("A", "A", *(str(i) for i in range(11)))
+    manager.set_tool_runner(runner)
+    task = await manager.add_check("watch", server="fake", tool="read", arguments={}, every_s=600,
+                                   first_in_s=3600, notify_when="changed")
+    try:
+        for index in range(13):
+            assert await manager._run(task) == "success"
+            task, = manager.list_reminders()
+            if index == 1:
+                assert task.runs[-1]["delivery"] == "released"
+        assert len(runner.calls) == 13
+        assert len(task.notices) == 12
+        assert len(task.runs) == reminders.RUNS_KEPT
+        assert sum(n.text.endswith(": A") for n in task.notices.values()) == 1
+        assert manager.cancel_reminder(task.reminder_id)
+        assert manager.list_reminders() == []
+        assert len(_kept(store)[task.reminder_id]["scheduler_lifecycle"]["notifications"]) == 12
+    finally:
+        await manager.shutdown()
+
+
+async def test_legacy_success_still_due_does_not_replay(store):
+    now = time.time()
+    _write(store, fire_at=now - 2, runs=[{"started": now - 2, "ended": now - 1, "status": "success"}])
+    original = store.read_bytes()
+    runner = Runner()
+    manager = _manager(store, runner)
+    try:
+        await manager.restore()
+        await asyncio.gather(*manager._tasks.values())
+        assert not runner.calls
+        assert len(manager.said) == 1
+        assert manager.list_reminders() == []
+        evidence, = store.parent.glob("*.recovery.*")
+        assert evidence.read_bytes() == original
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.parametrize("change", ["version", "identity", "notice", "consumed"])
+async def test_invalid_lifecycle_cannot_authorize_dispatch(store, change):
+    manager = _manager(store)
+    task = await _action(manager, fire_in=-1)
+    manager.close()
+    row = _kept(store)[task.reminder_id]
+    lifecycle = row["scheduler_lifecycle"]
+    if change == "version":
+        lifecycle["version"] = 99
+    if change == "identity":
+        lifecycle["occurrence_id"] = "unrelated"
+    if change == "notice":
+        lifecycle["notifications"] = {task.occurrence: {"due": task.fire_at, "state": "attempting"}}
+    if change == "consumed":
+        row["runs"] = [{"status": "success", "occurrence_id": task.occurrence}]
+    store.write_text(json.dumps([row]))
+    before = store.read_bytes()
+    runner = Runner()
+    successor = _manager(store, runner)
+    try:
+        with pytest.raises(reminders.SchedulerError):
+            await successor.restore()
+        assert not runner.calls
+        assert not successor.said
+        assert store.read_bytes() == before
+    finally:
+        successor.close()
+
+
+async def test_legacy_phase_cannot_prove_non_dispatch(store):
+    _write(store, fire_at=time.time() - 1, running={"run_id": "r", "started": time.time(), "phase": "claimed"})
+    runner = Runner()
+    manager = _manager(store, runner)
+    try:
+        await manager.restore()
+        await asyncio.gather(*manager._tasks.values())
+        assert runner.calls == []
+        assert manager.audited[0][1] == "unverified"
+    finally:
+        await manager.shutdown()
+
+
+async def test_cancelled_runner_after_effect_cannot_replay(store):
+    calls = []
+
+    async def cancelled(*_):
+        calls.append("effect")
+        raise asyncio.CancelledError
+
+    manager = ReminderManager(store_path=store)
+    manager.set_tool_runner(cancelled)
+    task = await _action(manager, fire_in=-1)
+    await manager._tasks[task.reminder_id]
+    await manager.shutdown()
+    successor = _manager(store, cancelled)
+    try:
+        await successor.restore()
+        await asyncio.gather(*successor._tasks.values())
+        assert calls == ["effect"]
+        assert len(successor.said) == 1
+        assert not successor.list_reminders()
+    finally:
+        await successor.shutdown()
+
+
+async def test_dispatch_guard_is_bound_to_arguments_and_single_use(store):
+    calls = []
+
+    async def guarded(server, tool, arguments, *, dispatch):
+        assert dispatch(server, tool, arguments, read_only=False)
+        calls.append(arguments)
+        with pytest.raises(reminders.SchedulerError):
+            dispatch(server, tool, arguments, read_only=False)
+        return SimpleNamespace(status="success")
+
+    async def changed(server, tool, arguments, *, dispatch):
+        arguments["zone"] = 42
+        dispatch(server, tool, arguments, read_only=False)
+        calls.append(arguments)
+
+    manager = _manager(store)
+    try:
+        manager.set_tool_runner(guarded, guarded=True)
+        assert await manager._run(await _action(manager, fire_in=3600)) == "success"
+        manager.set_tool_runner(changed, guarded=True)
+        with pytest.raises(reminders.SchedulerError):
+            await manager._run(await _action(manager, fire_in=3600))
+        assert calls == [{"zone": 1}]
+    finally:
+        await manager.shutdown()
+
+
+async def test_notification_only_records_do_not_count_as_active(store, monkeypatch):
+    monkeypatch.setattr(reminders, "MAX_TASKS", 1)
+    manager = ReminderManager(store_path=store)
+    manager.set_tool_runner(Runner())
+    try:
+        task = await _action(manager, fire_in=-1)
+        await manager._tasks[task.reminder_id]
+        assert not manager.list_reminders()
+        assert _kept(store)[task.reminder_id]["fired"]
+        assert "I'll remind" in await manager.set_reminder("next", seconds=3600)
+        assert [r.message for r in manager.list_reminders()] == ["next"]
+    finally:
+        await manager.shutdown()
 
 
 # ---- the time a reminder is set for ----
@@ -110,6 +294,7 @@ async def test_a_check_set_to_changes_only_speaks_when_the_result_changes(store,
     task = await manager.add_check("watch", server="w", tool="t", arguments={}, every_s=10, notify_when="changed")
     for _ in range(3):
         await manager._run(task)
+        task, = manager.list_reminders()
     manager.close()
     assert manager.said == ["Your check, watch: A", "Your check, watch: B"]  # nosec B101
 
@@ -244,6 +429,76 @@ def _write(store, **task):
     store.write_text(json.dumps([base]), encoding="utf-8")
 
 
+@pytest.mark.parametrize("every", [None, 600])
+async def test_interrupted_long_missed_action_has_one_outcome(store, every):
+    now = time.time()
+    due = now - 7250
+    _write(store, fire_at=due, every_s=every, running={"run_id": "a", "started": due})
+    runner = Runner()
+    manager = _manager(store, runner)
+    try:
+        said = await manager.restore(now=now)
+        assert len(said) == 1
+        assert [status for _, status, _ in manager.audited] == ["unverified"]
+        assert runner.calls == []
+        if every:
+            assert _kept(store)["action_1"]["fire_at"] == due + 13 * every
+        else:
+            assert _kept(store) == {}
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("case", ["expired", "changed", "disabled"])
+async def test_restore_preserves_authorization_and_disabled_state(store, case):
+    now = time.time()
+    _write(store, fire_at=now - 1, enabled=case != "disabled")
+    task = _kept(store)["action_1"]
+    if case == "expired":
+        task["approval"]["expires_at"] = now - 1
+    if case == "changed":
+        task["arguments"]["zone"] = 99
+    task["extra"] = {"approval": {"by": "owner", "expires_at": now + 1000}}
+    store.write_text(json.dumps([task]))
+    runner = Runner()
+    manager = _manager(store, runner)
+    try:
+        await manager.restore(now=now)
+        if case != "disabled":
+            await asyncio.wait_for(manager._tasks["action_1"], 5)
+            assert manager.audited[0][1] == "denied"
+        else:
+            assert not manager._tasks
+            assert not _kept(store)["action_1"]["enabled"]
+        assert runner.calls == []
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("bad", [
+    {"every_s": 0}, {"every_s": -1}, {"every_s": float("inf")}, {"every_s": 1e-30},
+    {"fire_at": float("nan")}, {"fire_at": True}, {"created_at": "invalid"},
+    {"kind": "unknown"}, {"approval": {"expires_at": "never"}}, {"running": {}},
+    {"enabled": 1}, {"runs": [None]}, {"arguments": []},
+])
+async def test_invalid_task_never_arms_a_timer(store, bad):
+    from Agent_Guru.platform.features.reminders import SchedulerError
+
+    _write(store, **bad)
+    before = store.read_bytes()
+    manager = _manager(store)
+    try:
+        with pytest.raises(SchedulerError):
+            await manager.restore()
+        assert not manager._tasks
+        assert not manager.said
+        assert not manager.audited
+        assert store.read_bytes() == before
+    finally:
+        manager.close()
+
+
+
 async def test_an_action_interrupted_by_a_restart_is_unverified_and_not_run_again(store):
     _write(store, fire_at=time.time() - 30, running={"run_id": "r1", "started": time.time() - 30})
     runner = Runner()
@@ -286,6 +541,24 @@ async def test_an_action_missed_by_a_little_runs_once(store):
     await asyncio.sleep(0.2)
     assert len(runner.calls) == 1  # nosec B101
     manager.close()
+
+
+async def test_overdue_check_catches_up_once_on_its_original_cadence(store):
+    now = time.time()
+    _write(store, reminder_id="check_1", kind="check", every_s=300,
+           fire_at=now - 300 * 100_000 - 45, approval=None)
+    runner = Runner()
+    manager = _manager(store, runner)
+    completed = asyncio.Event()
+    manager.set_audit(lambda *_: completed.set())
+    try:
+        await manager.restore(now=now)
+        await asyncio.wait_for(completed.wait(), 5)
+        assert len(runner.calls) == 1
+        assert _kept(store)["check_1"]["fire_at"] == now + 255
+    finally:
+        manager.close()
+
 
 
 async def test_many_missed_checks_run_once_not_in_a_burst(store):
@@ -346,6 +619,7 @@ async def test_a_watch_speaks_only_the_sentence_and_only_when_the_condition_hold
                                    every_s=MIN_CHECK_INTERVAL_S, first_in_s=3600, notify_when="met")
     for _ in range(3):
         await manager._run(task)
+        task, = manager.list_reminders()
     assert manager.said == ["Your check, the Delhi rain watch: It is raining in Delhi, National Capital Territory "  # nosec B101
                             "of Delhi, India now (light rain, 23.5°C)."]
 
