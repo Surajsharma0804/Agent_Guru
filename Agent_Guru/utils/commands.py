@@ -297,10 +297,14 @@ def memory(argv: list[str]) -> int:
     from Agent_Guru.platform.features.user_memory import get_user_memory
 
     store = get_user_memory()
-    if argv[:1] == ["forget"] and len(argv) == 2:
-        print("Forgotten." if store.delete(argv[1]) else f"Nothing is remembered as {argv[1]}.")  # noqa: T201
-        return 0
-    facts = store.get_all()
+    try:
+        if argv[:1] == ["forget"] and len(argv) == 2:
+            print("Forgotten." if store.delete(argv[1]) else f"Nothing is remembered as {argv[1]}.")  # noqa: T201
+            return 0
+        facts = store.get_all()
+    except OSError:
+        print("Could not access or update saved memory. Please try again.", file=sys.stderr)  # noqa: T201
+        return 1
     if not facts:
         print("Nothing is remembered about you yet.")  # noqa: T201
     for key, value in facts.items():

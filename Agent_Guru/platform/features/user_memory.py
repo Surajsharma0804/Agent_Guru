@@ -20,16 +20,11 @@ Memory architecture:
   - CUSTOM FACT keys (custom_fact_N) are LRU-evicted at 100 max.
   "It forgot my name" is far worse than losing an old miscellaneous fact.
 
+Each update locks a stable sidecar file, reads the current JSON object
+and publishes the changed object atomically. The JSON file itself is
+replaced on each save, so locking that file would not protect its successor.
+
 Fixed (this revision):
-    - self._lock previously only wrapped the disk I/O inside _save()/_load(),
-      not the actual dict/OrderedDict mutations in set()/get()/delete() - so
-      two concurrent calls (this module's own docstring anticipates "two
-      tasks extracting facts at once" from the async pipeline) could race on
-      self._facts / self._custom_facts_lru itself, not just the file write.
-      _save()/_load() no longer take the lock themselves; every public
-      method that touches state now wraps its whole body in `with
-      self._lock:` instead, matching the pattern already used in this
-      codebase's sibling module (reaction_rules.py).
     - get_user_memory()'s singleton creation had no lock at all (a real race
       if ever called from concurrent tasks - the same class of bug already
       fixed in reaction_rules.get_reaction_rules()). Added double-checked
@@ -39,24 +34,6 @@ Fixed (this revision):
       leaving personal data (name, location, family, hobbies) with default/
       inherited permissions on that platform. Added the same best-effort
       icacls-based restriction already used in reaction_rules.py.
-    - _load() didn't validate that the parsed JSON was actually a dict
-      before assigning it to self._facts - a corrupted or unexpected file
-      (e.g. a JSON list) would silently break every subsequent .get()/.set()
-      call. Now falls back to {} if the loaded value isn't a dict, matching
-      reaction_rules.py's same defensive check.
-    - _custom_fact_counter was a bare in-memory module global that resets to
-      0 every process restart. Since it isn't persisted, the first "remember
-      that X" after any restart would be assigned custom_fact_1 again -
-      silently OVERWRITING whatever the user had previously asked to
-      remember under that key. Replaced with a function that derives the
-      next free index from what's actually persisted (via the already-
-      loaded singleton), so correctness depends on saved state rather than
-      an in-memory counter that doesn't survive the process it counts
-      within. Residual limitation: two "remember" extractions in the same
-      turn, before either is persisted, could still compute the same next
-      index - same class of caveat as reaction_rules.py's documented
-      leftmost-connector limitation; not fixed here since it needs the
-      caller to persist between extractions, not a change to this function.
     - The generic "I am X [and/,/.]" pattern used for `name` extraction ran
       third in the pattern list - BEFORE current_goal / current_project /
       interests / age patterns - and its capture group was `.+?` with no
@@ -89,10 +66,12 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # DE-DUPLICATION: this module and speech/biometric/speaker_verifier.py each
 # carried a byte-identical private copy of _restrict_file_permissions (their
@@ -101,13 +80,21 @@ from typing import Any
 # disk under the process umask before the chmod landed.
 from Agent_Guru.utils.secure_file import restrict_file_permissions, secure_write_bytes
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 logger = logging.getLogger(__name__)
+_INVALID_MEMORY = "Invalid saved memory"
 
 #: Back-compat alias for the former module-private helper.
 _restrict_file_permissions = restrict_file_permissions
 
 # Where we store user facts
 _MEMORY_PATH = Path.home() / ".cache" / "agent_guru" / "user_memory.json"
+
+
+# Windows byte-range locks wait in one-second intervals. Serialize local callers first.
+_memory_lock = threading.Lock()
 
 
 class UserMemory:
@@ -117,8 +104,7 @@ class UserMemory:
       - PINNED facts (identity, preferences) - never evicted
       - CUSTOM facts (generic "remember that X") - LRU-evicted at 100 max
 
-    Thread-safe: every public method that reads or mutates state acquires
-    self._lock for its entire body (not just the disk write).
+    Reads and updates use the latest committed file. Storage failures raise OSError.
 
     Example::
 
@@ -133,82 +119,114 @@ class UserMemory:
 
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or _MEMORY_PATH
-        self._facts: dict[str, Any] = {}
-        # LRU tracker for custom facts only (pinned keys are excluded)
         self._custom_facts_lru: OrderedDict[str, bool] = OrderedDict()
-        # Thread safety: protects ALL reads/mutations of self._facts and
-        # self._custom_facts_lru, not just the disk write - see the "Fixed"
-        # note in the module docstring.
-        self._lock = threading.Lock()
-        self._load()
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (ValueError, RecursionError) as exc:
+            raise OSError(_INVALID_MEMORY) from exc
+        if not isinstance(data, dict):
+            raise OSError(_INVALID_MEMORY)
+        return data
+
+    @contextmanager
+    def _access(self, *, write: bool = False) -> Iterator[dict[str, Any]]:
+        with _memory_lock:
+            lock = self._path.with_name(self._path.name + ".lock")
+            if write:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+            elif not lock.exists():
+                # A legacy file or a fresh profile needs no side effects on first read.
+                yield self._read()
+                return
+
+            # Closing this handle releases the lock even if saving raises.
+            with lock.open("a+b") as handle:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+                facts = self._read()
+                if not write:
+                    yield facts
+                    return
+
+                before = facts.copy()
+                yield facts
+                if facts == before:
+                    return
+
+                # Keep eviction order provisional until the new file has been published.
+                order = self._custom_order(facts)
+                changed = [key for key in order if before.get(key) != facts[key]]
+                for key in changed:
+                    order.move_to_end(key)
+                while changed and len(order) > _MAX_CUSTOM_FACTS:
+                    oldest, _ = order.popitem(last=False)
+                    del facts[oldest]
+                secure_write_bytes(self._path, json.dumps(facts, indent=2, ensure_ascii=False).encode("utf-8"))
+                self._custom_facts_lru = order
+
+    def _custom_order(self, facts: dict[str, Any]) -> OrderedDict[str, bool]:
+        order = OrderedDict.fromkeys((key for key in self._custom_facts_lru if key in facts), True)
+        for key in facts:
+            if key not in _PINNED_KEYS:
+                order[key] = True
+        return order
 
     def set(self, key: str, value: Any) -> None:
-        """Store a fact about the user.
-
-        For list-type keys (hobbies, interests, friends), new values are
-        MERGED with existing ones instead of overwriting. This matches
-        the behavior of Alexa+ and ChatGPT memory - users accumulate
-        preferences over time, they don't replace them.
-
-        Custom fact keys (not in _PINNED_KEYS) are LRU-tracked and
-        evicted at _MAX_CUSTOM_FACTS to keep memory bounded.
-        """
+        """Store or merge a fact, preserving other writers' changes."""
         if key == "__forget__":
-            # FIX: this is a sentinel extract_user_fact() returns for the
-            # caller to interpret (find + delete a matching fact) - it must
-            # never be persisted as a literal fact key.
-            logger.debug("UserMemory.set: ignoring literal '__forget__' key")
             return
+        with self._access(write=True) as facts:
+            if key in _MERGEABLE_KEYS and key in facts:
+                value = _merge_values(facts[key], value)
+            if facts.get(key) != value:
+                facts[key] = value
 
-        with self._lock:
-            if key in _MERGEABLE_KEYS and key in self._facts:
-                # Merge: split both old and new by separators, deduplicate
-                existing = self._facts[key]
-                merged = _merge_values(existing, value)
-                if merged == existing:
-                    return  # No change - skip disk write
-                self._facts[key] = merged
-            else:
-                if self._facts.get(key) == value:
-                    return  # No change - skip disk write
-                self._facts[key] = value
-
-            # LRU tracking for custom facts (pinned keys are exempt)
-            if key not in _PINNED_KEYS:
-                self._custom_facts_lru[key] = True
-                self._custom_facts_lru.move_to_end(key)
-                # Evict oldest custom facts if over limit
-                while len(self._custom_facts_lru) > _MAX_CUSTOM_FACTS:
-                    evicted_key, _ = self._custom_facts_lru.popitem(last=False)
-                    self._facts.pop(evicted_key, None)
-                    logger.info("UserMemory: evicted LRU custom fact %r", evicted_key)
-
-            self._save_locked()
-            logger.debug("UserMemory: set %r = %r", key, self._facts[key])
+    def remember_custom(self, value: str) -> None:
+        """Allocate the key and insert the fact in the same transaction."""
+        with self._access(write=True) as facts:
+            facts[_next_custom_fact_key(facts)] = value
 
     def get(self, key: str, default: Any = None) -> Any:
         """Retrieve a stored fact. Touches LRU for custom facts."""
-        with self._lock:
-            value = self._facts.get(key, default)
-            # Touch LRU for custom facts on read (pinned keys exempt)
-            if key not in _PINNED_KEYS and key in self._custom_facts_lru:
+        with self._access() as facts:
+            if key in facts and key not in _PINNED_KEYS:
+                self._custom_facts_lru = self._custom_order(facts)
                 self._custom_facts_lru.move_to_end(key)
-            return value
+            return facts.get(key, default)
 
     def delete(self, key: str) -> bool:
-        """Remove a stored fact."""
-        with self._lock:
-            if key in self._facts:
-                del self._facts[key]
-                self._custom_facts_lru.pop(key, None)
-                self._save_locked()
-                return True
+        """Return False only for an absent key. Failed publication raises OSError."""
+        with self._access(write=True) as facts:
+            if key not in facts:
+                return False
+            del facts[key]
+            return True
+
+    def forget_custom(self, text: str) -> bool:
+        """Match and delete together so a reused key cannot delete a different fact."""
+        with self._access(write=True) as facts:
+            for key, value in facts.items():
+                if key.startswith("custom_fact_") and text.lower() in str(value).lower():
+                    del facts[key]
+                    return True
             return False
 
     def get_all(self) -> dict[str, Any]:
-        """Return all stored facts."""
-        with self._lock:
-            return dict(self._facts)
+        """Return a snapshot of the stored facts."""
+        with self._access() as facts:
+            return facts
 
     def add_learned_facts(self, facts: list[str], quarantined: list[str] = ()) -> int:  # type: ignore[assignment]
         """Keep facts the model picked out of conversation; returns how many were new.
@@ -217,10 +235,10 @@ class UserMemory:
         is not added again (compared without case). Quarantined facts are
         kept apart and never reach a prompt.
         """
-        with self._lock:
-            known = {str(v).strip().lower() for v in self._facts.values() if not isinstance(v, list)}
-            learned = list(self._facts.get("learned_facts", []))
-            held = list(self._facts.get("quarantined_facts", []))
+        with self._access(write=True) as current:
+            known = {str(v).strip().lower() for v in current.values() if not isinstance(v, list)}
+            learned = list(current.get("learned_facts", []))
+            held = list(current.get("quarantined_facts", []))
             known |= {f.lower() for f in learned} | {f.lower() for f in held}
             added = 0
             for target, cap, new in ((learned, _MAX_LEARNED_FACTS, facts), (held, _MAX_QUARANTINED_FACTS, quarantined)):
@@ -231,10 +249,9 @@ class UserMemory:
                         known.add(text.lower())
                         added += target is learned
                 del target[:-cap]
-            if learned == self._facts.get("learned_facts", []) and held == self._facts.get("quarantined_facts", []):
+            if learned == current.get("learned_facts", []) and held == current.get("quarantined_facts", []):
                 return 0
-            self._facts["learned_facts"], self._facts["quarantined_facts"] = learned, held
-            self._save_locked()
+            current["learned_facts"], current["quarantined_facts"] = learned, held
             return added
 
     def get_summary(self, max_chars: int = 500) -> str:
@@ -246,8 +263,7 @@ class UserMemory:
 
         Nickname takes precedence over name for addressing.
         """
-        with self._lock:
-            facts = dict(self._facts)
+        facts = self.get_all()
 
         if not facts:
             return ""
@@ -311,68 +327,6 @@ class UserMemory:
 
         summary = " ".join(parts)
         return summary[:max_chars]
-
-    def _load(self) -> None:
-        """Load facts from disk. Only called from __init__, before the
-        instance is shared with any other thread/task - no lock needed
-        here, matching reaction_rules.py's ReactionRuleStore._load().
-
-        Also rebuilds the LRU tracker for custom facts.
-        """
-        try:
-            if self._path.exists():
-                data = json.loads(self._path.read_text(encoding="utf-8"))
-                # FIX: previously assigned `data` to self._facts with no
-                # type check - a corrupted or unexpected file (e.g. a JSON
-                # list) would silently break every subsequent get()/set()
-                # call. Matches reaction_rules.py's same defensive check.
-                if isinstance(data, dict):
-                    self._facts = data
-                    # Rebuild LRU tracker for custom facts
-                    self._custom_facts_lru = OrderedDict()
-                    for k in self._facts:
-                        if k not in _PINNED_KEYS:
-                            self._custom_facts_lru[k] = True
-                    logger.debug(
-                        "UserMemory: loaded %d facts (%d pinned, %d custom)",
-                        len(self._facts),
-                        sum(1 for k in self._facts if k in _PINNED_KEYS),
-                        len(self._custom_facts_lru),
-                    )
-                else:
-                    logger.warning(
-                        "UserMemory: %s did not contain a JSON object - ignoring",
-                        self._path,
-                    )
-        except Exception:
-            logger.exception("UserMemory: failed to load")
-            self._facts = {}
-
-    def _save_locked(self) -> None:
-        """Persist facts to disk. Caller MUST already hold self._lock.
-
-        FIX: previously named _save() and acquired self._lock itself, but
-        set()/delete() didn't hold the lock around their own dict mutations
-        before calling it - so the lock only ever protected the file write,
-        not the in-memory state (see module docstring). Renamed to make the
-        "caller holds the lock" contract explicit; all call sites are
-        methods that already wrap their whole body in `with self._lock:`.
-        threading.Lock is non-reentrant, so this must never acquire the
-        lock itself.
-        """
-        try:
-            # Owner-only from the first byte, and replaced atomically. The
-            # previous write_text()-then-chmod sequence left the user's facts
-            # world-readable for the duration of the write, and truncated the
-            # existing file first, so a crash mid-save lost every remembered
-            # fact instead of keeping the last good copy.
-            secure_write_bytes(
-                self._path,
-                json.dumps(self._facts, indent=2, ensure_ascii=False).encode("utf-8"),
-            )
-        except Exception:
-            logger.exception("UserMemory: failed to save")
-
 
 # Module-level singleton - shared across the whole app
 _user_memory: UserMemory | None = None
@@ -617,26 +571,8 @@ _FORGET_RE = re.compile(
 _CUSTOM_FACT_KEY_RE = re.compile(r"custom_fact_(\d+)$")
 
 
-def _next_custom_fact_key() -> str:
-    """Return the next unused custom_fact_N key.
-
-    FIX: previously a bare module-level counter (`_custom_fact_counter`)
-    that only lived in memory and reset to 0 on every process restart.
-    Since it wasn't persisted, the first "remember that X" after any
-    restart would be assigned custom_fact_1 again - silently OVERWRITING
-    whatever the user had previously asked to remember under that key.
-    Deriving the next index from what's actually persisted (via the
-    already-loaded singleton) ties correctness to saved state instead of a
-    counter that doesn't survive the process it's counting within.
-
-    Residual limitation: two "remember" extractions in the same turn,
-    before either has actually been persisted via UserMemory.set(), could
-    still compute the same next index - fixing that needs the caller to
-    persist between extractions, not a change here. Documented rather than
-    speculatively patched, same spirit as reaction_rules.py's known
-    leftmost-connector limitation.
-    """
-    existing = get_user_memory().get_all()
+def _next_custom_fact_key(existing: dict[str, Any]) -> str:
+    """Return the next unused key for this snapshot."""
     max_n = 0
     for k in existing:
         m = _CUSTOM_FACT_KEY_RE.match(k)
@@ -770,6 +706,6 @@ def extract_user_fact(transcript: str) -> tuple[str, str] | None:
     if rm:
         fact_text = rm.group(1).strip().rstrip(".,!?")
         if 2 < len(fact_text) < 300:
-            return _next_custom_fact_key(), fact_text
+            return _next_custom_fact_key(get_user_memory().get_all()), fact_text
 
     return None

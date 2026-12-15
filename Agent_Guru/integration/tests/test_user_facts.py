@@ -12,11 +12,23 @@ in the next with "I seriously have no clue where you live".
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
 import numpy as np
 import pytest
 
 from Agent_Guru.integration.orchestrator import ActionStatus, IntegrationOrchestrator, Personality, WakeWordEvent
 from Agent_Guru.platform.features import user_memory as user_memory_module
+from Agent_Guru.utils import commands
+
+
+_STORAGE_FAILURE = "synthetic failure"
 
 
 class Policy:
@@ -34,6 +46,149 @@ def facts(tmp_path, monkeypatch):
     store = user_memory_module.UserMemory(tmp_path / "user_memory.json")
     monkeypatch.setattr(user_memory_module, "_user_memory", store)
     return store
+
+
+def test_deletion_survives_stale_writes_and_learned_facts(facts, tmp_path):
+    path = tmp_path / "user_memory.json"
+    facts.set("name", "Sample")
+    facts.set("location", "North")
+    other = user_memory_module.UserMemory(path)
+    assert other.get("location") == "North"
+    assert facts.delete("location")
+    other.set("age", "30")
+    facts.add_learned_facts(["plays piano"], ["private"])
+    assert other.get_all() == user_memory_module.UserMemory(path).get_all() == {
+        "name": "Sample", "age": "30", "learned_facts": ["plays piano"], "quarantined_facts": ["private"],
+    }
+    assert "North" not in other.get_summary()
+    assert "private" not in other.get_summary()
+
+
+def test_running_manager_sees_cli_deletion_without_restart(facts, tmp_path, capsys):
+    facts.set("name", "Sample")
+    running = user_memory_module.UserMemory(tmp_path / "user_memory.json")
+    assert running.get("name") == "Sample"
+    assert commands.memory(["forget", "name"]) == 0
+    assert capsys.readouterr().out.strip() == "Forgotten."
+    assert running.get("name") is None
+    assert "Sample" not in running.get_summary()
+    assert commands.memory(["forget", "name"]) == 0
+    assert "Nothing is remembered" in capsys.readouterr().out
+
+
+def test_concurrent_updates_preserve_all_facts(tmp_path):
+    path = tmp_path / "user_memory.json"
+    ready = Barrier(6, timeout=10)
+
+    def writer(index):
+        store = user_memory_module.UserMemory(path)
+        ready.wait()
+        store.set(f"item{index}", str(index))
+        store.set("hobbies", f"sport{index}")
+
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        list(workers.map(writer, range(6)))
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert set(stored.pop("hobbies").split(", ")) == {f"sport{i}" for i in range(6)}
+    assert stored == {f"item{i}": str(i) for i in range(6)}
+
+
+def test_stale_process_cannot_restore_deleted_fact(facts, tmp_path):
+    facts.set("location", "North")
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from Agent_Guru.platform.features.user_memory import UserMemory
+store = UserMemory(Path("user_memory.json"))
+assert store.get("location") == "North"
+print("ready", flush=True)
+assert input() == "write"
+store.set("age", "30")
+"""
+    root = Path(__file__).resolve().parents[3]
+    with subprocess.Popen(
+        [sys.executable, "-IB", "-c", script, str(root), "AG_FACT_PROBE"],
+        cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as child:
+        try:
+            assert child.stdout.readline().strip() == "ready"
+            assert facts.delete("location")
+            facts.set("name", "Sample")
+            child.communicate("write\n", timeout=10)
+            assert child.returncode == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+    stored = user_memory_module.UserMemory(tmp_path / "user_memory.json")
+    assert stored.get_all() == {"name": "Sample", "age": "30"}
+
+
+@pytest.mark.parametrize("failure", ["write", "fsync", "replace"])
+def test_cli_does_not_confirm_failed_deletion(facts, tmp_path, capsys, monkeypatch, failure):
+    facts.set("name", "Sample")
+    path = tmp_path / "user_memory.json"
+    before = path.read_bytes()
+
+    def fail(*args, **kwargs):
+        raise OSError(_STORAGE_FAILURE)
+
+    with monkeypatch.context() as patch:
+        if failure == "write":
+            patch.setattr(user_memory_module, "secure_write_bytes", fail)
+        else:
+            patch.setattr(os, failure, fail)
+        status = commands.memory(["forget", "name"])
+    assert status != 0
+    output = capsys.readouterr()
+    assert "could not" in (output.out + output.err).lower()
+    assert "Forgotten" not in output.out
+    assert facts.get("name") == "Sample"
+    assert path.read_bytes() == before
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("bad", [b"broken", b"[]", b"\\xff"])
+def test_unreadable_facts_are_never_overwritten(facts, tmp_path, bad):
+    path = tmp_path / "user_memory.json"
+    path.write_bytes(bad)
+    with pytest.raises(OSError, match="Invalid saved memory"):
+        facts.set("age", "30")
+    assert path.read_bytes() == bad
+
+
+def test_failed_save_does_not_change_eviction_order(facts, monkeypatch):
+    monkeypatch.setattr(user_memory_module, "_MAX_CUSTOM_FACTS", 2)
+    facts.set("name", "Sample")
+    facts.set("one", "first")
+    facts.set("two", "second")
+    assert facts.get("one") == "first"
+
+    def fail(*args, **kwargs):
+        raise OSError(_STORAGE_FAILURE)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(user_memory_module, "secure_write_bytes", fail)
+        with pytest.raises(OSError, match=_STORAGE_FAILURE):
+            facts.set("three", "failed")
+    facts.set("four", "fourth")
+    assert facts.get_all() == {"name": "Sample", "one": "first", "four": "fourth"}
+
+
+def test_unavailable_store_cannot_be_reported_as_empty(facts, monkeypatch, capsys):
+    facts.set("name", "Sample")
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError(_STORAGE_FAILURE)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", unavailable)
+        assert commands.memory(["show"]) != 0
+        assert commands.memory(["forget", "name"]) != 0
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Could not" in output.err
+    assert facts.get("name") == "Sample"
 
 
 def _orchestrator(allow=False):
@@ -81,6 +236,26 @@ async def test_remember_and_forget_work(facts):
     _, spoken = await _turn(orch, "forget that my exam is on Monday")
     assert "my exam is on Monday" not in facts.get_all().values()  # nosec B101
     assert spoken == "done, bhool gaya!"  # nosec B101
+
+
+async def test_failed_forget_is_spoken_as_a_failure(facts, monkeypatch):
+    facts.set("custom_fact_1", "exam on Monday")
+
+    def fail(*args, **kwargs):
+        raise OSError(_STORAGE_FAILURE)
+
+    monkeypatch.setattr(user_memory_module, "secure_write_bytes", fail)
+    result, spoken = await _turn(_orchestrator(), "forget that exam on Monday")
+    assert result.action_status is ActionStatus.FAILED
+    assert spoken == "I couldn't update your saved memory. Please try again."
+    assert facts.get("custom_fact_1") == "exam on Monday"
+
+
+async def test_stale_custom_key_cannot_overwrite_another_turn(facts, monkeypatch):
+    facts.set("custom_fact_1", "first event")
+    monkeypatch.setattr(user_memory_module, "extract_user_fact", lambda _: ("custom_fact_1", "second event"))
+    await _turn(_orchestrator(), "remember that second event")
+    assert facts.get_all() == {"custom_fact_1": "first event", "custom_fact_2": "second event"}
 
 
 async def test_a_question_carrying_a_fact_keeps_the_fact_and_is_still_answered(facts):

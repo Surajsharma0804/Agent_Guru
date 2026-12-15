@@ -1396,9 +1396,14 @@ class IntegrationOrchestrator:
             fact_reply = None
             if intent_type in {"", "conversation", "information"}:
                 with _timed(result, "user_facts"):
-                    fact_reply = await self._handle_user_memory(result.transcript or "", _pipeline_mode, intent_type)
-            if fact_reply is not None:
-                result.action_result, result.action_status = fact_reply, ActionStatus.SUCCESS
+                    try:
+                        fact_reply = await self._handle_user_memory(result.transcript or "", _pipeline_mode, intent_type)
+                    except OSError:
+                        fact_reply = "I couldn't update your saved memory. Please try again."
+                        result.action_result, result.action_status = fact_reply, ActionStatus.FAILED
+                    else:
+                        if fact_reply is not None:
+                            result.action_result, result.action_status = fact_reply, ActionStatus.SUCCESS
 
             # Stage 6: Policy check
             if fact_reply is None:
@@ -3881,20 +3886,17 @@ class IntegrationOrchestrator:
 
         key, value = fact
 
-        # Handle "forget" commands
+        memory = get_user_memory()
         if key == "__forget__":
-            _mem = get_user_memory()
-            _all_facts = _mem.get_all()
-            for fk, fv in _all_facts.items():
-                if fk.startswith("custom_fact_") and value.lower() in str(fv).lower():
-                    _mem.delete(fk)
-                    _lang = _mem.get("code_mixing", "hinglish")
-                    if _lang == "hinglish":
-                        return "done, bhool gaya!"
-                    return "done, forgot that!"
-            return "hmm, I don't remember that one."
+            language = memory.get("code_mixing", "hinglish")
+            if not memory.forget_custom(value):
+                return "hmm, I don't remember that one."
+            return "done, bhool gaya!" if language == "hinglish" else "done, forgot that!"
 
-        get_user_memory().set(key, value)
+        if key.startswith("custom_fact_"):
+            memory.remember_custom(value)
+        else:
+            memory.set(key, value)
 
         # The user asked a question. Whatever this returns becomes the spoken
         # reply (_finalize_tts_text prefers action_result over llm_response),
