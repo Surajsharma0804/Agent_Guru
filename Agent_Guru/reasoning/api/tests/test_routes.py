@@ -249,7 +249,17 @@ def test_same_origin_websocket_still_requires_authentication(client):
         assert ws.receive_json()["data"]["user_id"] == "alice"
 
 
-def test_clock_answers_change_across_midnight_without_tools_or_llm(client, monkeypatch):
+@pytest.mark.parametrize(
+    ("time_question", "date_question"),
+    [
+        ("what time is it", "what day is it"),
+        ("What time is it?", "What day is it?"),
+        ("What's the time?", "What is the date today?"),
+    ],
+)
+def test_clock_answers_change_across_midnight_without_tools_or_llm(
+    client, monkeypatch, time_question, date_question,
+):
     from Agent_Guru.reasoning import engine
 
     real = engine.ReasoningEngine(llm_reasoning=None)
@@ -261,14 +271,14 @@ def test_clock_answers_change_across_midnight_without_tools_or_llm(client, monke
     ):
         monkeypatch.setattr(engine, "_local_now", lambda now=instant: now)
         result = client.post(
-            "/v1/process", headers=bearer(), json={"user_id": "alice", "text": "what time is it"},
+            "/v1/process", headers=bearer(), json={"user_id": "alice", "text": time_question},
         )
         assert result.status_code == 200
         assert result.json()["success"]
         assert time_text in result.json()["response"]
         with client.websocket_connect("/v1/ws", headers=bearer()) as ws:
             ws.receive_json()
-            ws.send_json({"type": "request", "data": {"text": "what day is it"}})
+            ws.send_json({"type": "request", "data": {"text": date_question}})
             reply = ws.receive_json()
             assert reply["type"] == "response"
             assert reply["data"]["success"]

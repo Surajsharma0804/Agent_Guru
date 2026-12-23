@@ -458,6 +458,12 @@ class IntentDetectionEngine:
         if self.fast_router:
             fast_path_attempted = True
             match = self.fast_router.match(text)
+            if match is None and text.rstrip().endswith("?"):
+                # A question mark can be part of a tool argument. Only retry
+                # the read-only clock intents without it.
+                question = self.fast_router.match(text.rstrip().removesuffix("?"))
+                if question and question.intent_type in {"query_time", "query_date"}:
+                    match = question
 
             if match and match.confidence >= 0.95:
                 # Fast-path success!

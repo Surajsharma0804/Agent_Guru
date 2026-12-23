@@ -221,6 +221,10 @@ patterns:
     intent: "query_date"
     entities: {}
 
+  - pattern: "what is the date today"
+    intent: "query_date"
+    entities: {}
+
   - pattern: "what day is it"
     intent: "query_date"
     entities: {}
