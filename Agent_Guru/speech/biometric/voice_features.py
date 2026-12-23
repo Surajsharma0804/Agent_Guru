@@ -70,6 +70,9 @@ class VoiceFeatureExtractor:
             if len(audio) == 0:
                 msg = "Audio data is empty"
                 raise VoiceBiometricError(msg)
+            if not np.isfinite(audio).all():
+                msg = "Audio contains non-finite samples"
+                raise VoiceBiometricError(msg)
 
             if sample_rate <= 0:
                 msg = f"Invalid sample rate: {sample_rate}"

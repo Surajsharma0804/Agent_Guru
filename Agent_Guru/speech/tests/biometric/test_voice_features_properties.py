@@ -255,6 +255,14 @@ class TestVoiceBiometricConfidenceBounds:
                 f"Quality score {quality} outside [0.0, 1.0] for audio type"
             )
     
+    @pytest.mark.parametrize("sample", [np.nan, np.inf, -np.inf])
+    @pytest.mark.asyncio
+    async def test_non_finite_samples_rejected_before_normalization(self, sample):
+        audio = np.zeros(16000, dtype=np.float32)
+        audio[100] = sample
+        with np.errstate(invalid="raise"), pytest.raises(VoiceBiometricError, match="non-finite"):
+            await VoiceFeatureExtractor().extract_features(audio, 16000)
+
     @given(audio_data())
     @settings(max_examples=50, deadline=None)
     @pytest.mark.asyncio

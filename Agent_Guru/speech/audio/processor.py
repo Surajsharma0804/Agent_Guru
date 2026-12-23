@@ -68,6 +68,8 @@ class AudioProcessor:
             AudioProcessingError: If processing fails
 
         """
+        if not audio.size:
+            return audio.copy()
         try:
             processed = audio.copy()
 
@@ -135,6 +137,10 @@ class AudioProcessor:
             Noise-reduced audio
 
         """
+        # The default stationary gate overlaps 768 samples. SciPy requires
+        # the overlap to be strictly smaller than the available window.
+        if audio.size <= 768:
+            return audio
         try:
             nr = _get_noisereduce()
             if nr is None:
@@ -151,6 +157,7 @@ class AudioProcessor:
                 sr=self.sample_rate,
                 prop_decrease=self.config.noise_reduction_strength,
                 stationary=True,
+                win_length=min(1024, audio.size),
             )
 
             return reduced
@@ -206,6 +213,8 @@ class AudioProcessor:
         """
         try:
             # Calculate current RMS
+            if not audio.size:
+                return audio
             rms = np.sqrt(np.mean(audio**2))
 
             if rms < 1e-6:  # Silence

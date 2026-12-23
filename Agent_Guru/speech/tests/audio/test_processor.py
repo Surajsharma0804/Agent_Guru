@@ -74,6 +74,18 @@ class TestAudioProcessor:
         assert not np.all(processed == 0)  # nosec B101
     
     @pytest.mark.asyncio
+    async def test_short_read_still_uses_noise_reduction(self, processor, monkeypatch):
+        from unittest.mock import Mock
+
+        backend = Mock()
+        audio = np.linspace(-0.5, 0.5, 800, dtype=np.float32)
+        backend.reduce_noise.return_value = audio * 0.5
+        monkeypatch.setattr("Agent_Guru.speech.audio.processor._get_noisereduce", lambda: backend)
+        reduced = await processor.reduce_noise(audio)
+        backend.reduce_noise.assert_called_once()
+        np.testing.assert_array_equal(reduced, audio * 0.5)
+
+    @pytest.mark.asyncio
     async def test_reduce_noise_clean_audio(self, processor, clean_audio):
         """Test noise reduction on clean audio."""
         reduced = await processor.reduce_noise(clean_audio)
