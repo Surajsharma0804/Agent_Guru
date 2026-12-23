@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
+import numpy as np
 import pytest
 
 from Agent_Guru.integration.media_tools import MediaTools, allowed_audio
@@ -40,6 +43,80 @@ async def test_a_voice_note_in_the_owners_folder_is_transcribed(folders):
     whisper = Whisper()
     text, is_error, _ = await MediaTools(transcriber=whisper).call("transcribe_audio", {"path": str(note)})
     assert not is_error and "call the electrician tomorrow" in text and "note.m4a" in text  # nosec B101
+
+
+@pytest.fixture
+def local_whisper(monkeypatch):
+    from faster_whisper import WhisperModel
+
+    from Agent_Guru.speech.stt.whisper_stt import WhisperTranscriber
+
+    # Keep Whisper's input dispatch and decoder real. A tone would be discarded by
+    # voice detection, so pass the whole clip to the feature extractor.
+    monkeypatch.setattr(
+        "faster_whisper.transcribe.get_speech_timestamps",
+        lambda audio, options: [{"start": 0, "end": len(audio)}],
+    )
+    model = Mock()
+    model.transcribe = partial(WhisperModel.transcribe, model, suppress_tokens=None)
+    model.model.is_multilingual = False
+    model.feature_extractor.sampling_rate = 16000
+    model.generate_segments.return_value = [
+        SimpleNamespace(text="test recording", start=0.0, end=0.25, words=None, avg_logprob=-0.1)
+    ]
+    transcriber = WhisperTranscriber(device="cpu")
+    monkeypatch.setattr(transcriber, "_load_model", lambda: model)
+    return transcriber, model.feature_extractor
+
+
+@pytest.mark.parametrize("suffix", ["wav", "mp3", "flac"])
+async def test_voice_note_decodes_both_channels_at_whisper_rate(folders, local_whisper, suffix):
+    import soundfile as sf
+
+    transcriber, features = local_whisper
+    path = folders / f"note.{suffix}"
+    time = np.arange(24000) / 48000
+    tones = np.sin(2 * np.pi * time[:, None] * [440, 880])
+    sf.write(path, 0.4 * tones, 48000)
+
+    text, is_error, _ = await MediaTools(transcriber=transcriber).call(
+        "transcribe_audio", {"path": str(path), "language": "en"}
+    )
+    assert not is_error
+    assert path.name in text
+    assert "test recording" in text
+    features.assert_called_once()
+    samples = features.call_args.args[0]
+    assert samples.dtype == np.float32
+    assert samples.shape == (8000,)
+    # MP3 is lossy. Both original frequencies must survive the downmix at equal gain.
+    amplitudes = 2 * np.abs(np.fft.rfft(samples)) / len(samples)
+    np.testing.assert_allclose(amplitudes[[220, 440]], [0.2, 0.2], atol=0.025)
+    path.unlink()
+
+
+def test_microphone_samples_bypass_file_decoder(local_whisper, monkeypatch):
+    transcriber, features = local_whisper
+    monkeypatch.setattr("faster_whisper.transcribe.decode_audio", Mock(side_effect=AssertionError))
+    samples = np.linspace(-0.25, 0.25, 8000, dtype=np.float32)
+    result = transcriber.transcribe(samples, 16000, language="en")
+    assert result.text == "test recording"
+    np.testing.assert_array_equal(features.call_args.args[0], samples)
+
+
+async def test_invalid_audio_is_released_without_inference(folders, local_whisper):
+    from av.error import InvalidDataError
+
+    from Agent_Guru.speech.exceptions import GuruSpeechError
+
+    transcriber, features = local_whisper
+    path = folders / "invalid.wav"
+    path.write_bytes(b"this is not a recording")
+    with pytest.raises(GuruSpeechError, match="File transcription failed") as error:
+        await MediaTools(transcriber=transcriber).call("transcribe_audio", {"path": str(path)})
+    assert isinstance(error.value.__cause__, InvalidDataError)
+    features.assert_not_called()
+    path.unlink()
 
 
 @pytest.mark.parametrize(("make", "why"), [

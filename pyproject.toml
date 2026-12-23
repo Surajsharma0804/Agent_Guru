@@ -41,7 +41,7 @@ dependencies = [
     # Agent_Guru/reasoning/llm/providers/{openai,anthropic}_provider.py, and
     # both of those are imported lazily inside functions, so a default install
     # imports cleanly without them.
-    "transformers>=4.36.0",
+    "transformers>=5.25.0",
     # Not 2.1: before 2.6.0, torch.load(weights_only=True) still executes code
     # from a crafted file (GHSA-53q9-r3pm-6pq6, critical). vision/training
     # loads user-supplied checkpoints with that call and relies on it being
@@ -99,6 +99,7 @@ dependencies = [
     # model for every spoken answer.
     "sounddevice>=0.5.0",
     "faster-whisper>=0.9.0",
+    # PyAV 18.1.1 fixes a double free when decoding custom audio channel layouts.
     # faster-whisper's decode_audio() calls av.open(..., metadata_errors=
     # "ignore"), and PyAV 19.0.0 removed that argument. faster-whisper only
     # asks for av>=11, so a fresh install took 19.0.0 and every file
@@ -107,7 +108,7 @@ dependencies = [
     # touches av, which is why only new users saw it. faster-whisper 1.2.1,
     # the newest release, still passes the argument; 18.1.0 accepts it.
     # Lift the bound once a faster-whisper release stops passing it.
-    "av>=11,<19",
+    "av>=18.1.1,<19",
     "silero-vad>=5.1",
     # 0.5.0 is the first client whose chat() takes think=. The adapter sends
     # think=False so a thinking model such as gemma4 answers instead of
@@ -182,6 +183,13 @@ Changelog = "https://github.com/Surajsharma0804/Agent_Guru/blob/main/CHANGELOG.m
 agent-guru = "Agent_Guru.__main__:_run"
 
 [project.optional-dependencies]
+# Optional Windows audio backends. The trained wake pair and OpenWakeWord
+# feature models are separate assets and must already be installed.
+windows-voice = [
+    "openwakeword==0.6.0; sys_platform == 'win32'",
+    "noisereduce==3.0.3; sys_platform == 'win32'",
+]
+
 # Optional cloud LLM providers. The local Ollama provider is the default and
 # needs nothing from here.
 #   pip install agent-guru[cloud]
@@ -325,7 +333,7 @@ test = [
     "anthropic>=0.8.0",
     # ML / speech / vision stack the tests exercise for real
     "torch>=2.13.0",
-    "transformers>=4.36.0",
+    "transformers>=5.25.0",
     "sentence-transformers>=5.6.0",
     "pytorch-lightning>=2.0.0",
     "nltk>=3.10.4",
@@ -377,7 +385,7 @@ training = [
     "torchvision>=0.21.0",
     "torchaudio>=2.6.0",
     "pytorch-lightning>=2.1.0",
-    "transformers>=4.36.0",
+    "transformers>=5.25.0",
     "tensorboard>=2.15.0",
     "nlpaug>=1.1.11",
     "nltk>=3.10.4",

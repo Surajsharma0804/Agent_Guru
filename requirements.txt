@@ -57,7 +57,7 @@ openai-whisper>=20230314
 faster-whisper>=0.9.0
 # PyAV 19 removed av.open(metadata_errors=), which faster-whisper 1.2.1
 # still passes, so file transcription failed. See pyproject.toml.
-av>=11,<19
+av>=18.1.1,<19
 
 # Text-to-Speech (FREE, LOCAL, NATURAL)
 kokoro-onnx>=0.5.0  # The assistant's voice: speech/tts/tts_engine.py speaks every answer with it
@@ -65,7 +65,7 @@ sounddevice>=0.5.0  # Audio playback for synthesized speech
 pyttsx3>=2.90  # Fallback TTS (robotic but works offline)
 
 # Natural Language Processing
-transformers>=4.36.0
+transformers>=5.25.0
 tokenizers>=0.13.0
 sentencepiece>=0.1.99
 sentence-transformers>=5.6.0  # earlier: custom code from local models (GHSA-jhr6-gm9c-rqjv)
@@ -79,6 +79,9 @@ anthropic>=0.8.0
 langchain>=0.1.0
 langchain-core>=0.1.0
 langchain-community>=0.0.20
+# Earlier clients pull in the vulnerable orjson codec even when the app uses stdlib JSON.
+langsmith>=0.16.12
+langgraph-sdk>=0.4.17
 
 # Imported at module scope by shipped code but previously declared nowhere, so
 # a clean install of this file produced an ImportError on first use:
@@ -143,7 +146,6 @@ aiohttp>=3.8.0
 requests>=2.31.0
 
 # Performance Optimization
-orjson>=3.9.0  # Fast JSON serialization (5-10x faster than json)
 py-spy>=0.3.14  # Profiling tool for production
 
 # Platform Integration
@@ -161,7 +163,7 @@ pynput>=1.7.6  # Keyboard/mouse input monitoring
 # most other text formats work without them.
 python-pptx>=0.6.23
 python-docx>=1.1.0
-pypdf>=6.21.4
+pypdf>=7.2.0
 
 # Optional: Enhanced Features
 # Uncomment if needed:
