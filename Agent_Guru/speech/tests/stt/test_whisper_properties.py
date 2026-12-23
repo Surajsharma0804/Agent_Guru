@@ -56,7 +56,8 @@ class TestWhisperSTTProperties:
     """Property-based tests for Whisper STT."""
     
     @pytest.fixture(scope="class")
-    def transcriber(self):
+    @staticmethod
+    def transcriber():
         """Create a shared WhisperTranscriber instance."""
         return WhisperTranscriber(model_size="tiny", device="cpu")
     

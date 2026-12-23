@@ -117,6 +117,57 @@ async def check_dependencies() -> ComponentHealth:
     return _ok("dependencies", f"{len(wanted)} required packages import")
 
 
+async def check_local_assets() -> ComponentHealth:
+    """Inventory local files without starting inference or fetching weights."""
+    return await asyncio.to_thread(_local_assets)
+
+
+def _local_assets() -> ComponentHealth:
+    from pathlib import Path
+
+    from huggingface_hub import constants, try_to_load_from_cache
+
+    from Agent_Guru.reasoning.memory.embedding import _onnx_folder
+    from Agent_Guru.speech.config import STTConfig
+    from Agent_Guru.speech.stt.whisper_stt import missing_model_files
+    from Agent_Guru.speech.tts.tts_engine import _MODEL_PATH, _VOICES_PATH
+    from Agent_Guru.utils.path_utils import app_data_dir
+
+    cache = Path(constants.HF_HUB_CACHE)
+    snapshots = sorted(cache.glob("models--Systran--faster-whisper-*/snapshots/*"))
+    sizes = sorted({p.parent.parent.name.split("faster-whisper-")[-1] for p in snapshots
+                    if not missing_model_files(p)})
+    config = STTConfig()
+    notes = ["Whisper snapshots: " + (", ".join(sizes) or "none")]
+    problems = []
+    if config.model_path:
+        missing = missing_model_files(Path(config.model_path))
+        if missing:
+            return _fail("local_assets", notes[0] + ". AGENT_GURU_STT_MODEL_PATH needs " + ", ".join(missing))
+        notes.append("configured Whisper files present")
+    elif config.model_size not in sizes:
+        problems.append(f"Whisper {config.model_size} absent. Set AGENT_GURU_STT_MODEL_PATH to a local snapshot")
+    if "tiny" not in sizes:
+        problems.append("Whisper tiny absent for fallback wake recognition")
+    for label, model in (("MiniLM", "sentence-transformers/all-MiniLM-L6-v2"),
+                         ("MPNet", "sentence-transformers/all-mpnet-base-v2")):
+        export = _onnx_folder(model)
+        if all((export / f).is_file() for f in ("tokenizer.json", "model.onnx")):
+            continue
+        if not any(isinstance(try_to_load_from_cache(model, f), str) for f in ("model.safetensors", "pytorch_model.bin")):
+            problems.append(f"{label} weights absent for text embeddings")
+    if not (_MODEL_PATH.is_file() and _VOICES_PATH.is_file()):
+        problems.append("Kokoro files incomplete. Speech will try the system voice")
+    for package in ("openwakeword", "noisereduce"):
+        if importlib.util.find_spec(package) is None:
+            problems.append(f"{package} absent")
+    wake = app_data_dir("wake_models", create=False)
+    if not all((wake / name).is_file() for name in ("hey_guru.onnx", "hey_maya.onnx")):
+        problems.append("Guru/Maya wake pair incomplete")
+    report = _warn if problems else _ok
+    return report("local_assets", ". ".join(notes + problems), whisper=sizes)
+
+
 async def check_ollama() -> ComponentHealth:
     host = _ollama_host()
     try:
@@ -254,7 +305,7 @@ async def check_speaker(play: bool = False) -> ComponentHealth:
 
 
 async def check_speech() -> ComponentHealth:
-    """Kokoro says a test phrase and Whisper must hear it back, through the app's own SpeechEngine."""
+    """Check the speech round trip, including installations using a fallback voice."""
     import numpy as np
 
     from Agent_Guru.speech.engine import SpeechEngine
@@ -272,7 +323,7 @@ async def check_speech() -> ComponentHealth:
     try:
         audio, rate = await asyncio.to_thread(engine.synthesize_to_array, _TEST_PHRASE, PersonalityType.GURU)
     except Exception as exc:
-        return _fail("speech", f"speech output (Kokoro) failed: {exc}")
+        return _fail("speech", f"speech output failed: {exc}")
     tts_s = time.perf_counter() - started
     audio = np.asarray(audio, dtype=np.float32)
     if rate != 16000:
@@ -290,8 +341,8 @@ async def check_speech() -> ComponentHealth:
             "stt_s": round(stt_s, 2)}
     heard_words = set(text.split())
     if sum(word in heard_words for word in _TEST_PHRASE.split()) < _TEST_WORDS_NEEDED:
-        return _fail("speech", f"Kokoro spoke {_TEST_PHRASE!r} but Whisper heard {text!r}", **meta)
-    summary = f"Kokoro spoke the test phrase in {tts_s:.1f} s and Whisper heard it in {stt_s:.1f} s on the {device.upper()}"
+        return _fail("speech", f"Expected {_TEST_PHRASE!r} but Whisper heard {text!r}", **meta)
+    summary = f"Speech synthesis took {tts_s:.1f} s and Whisper recognized the phrase in {stt_s:.1f} s on {device.upper()}"
     if device != "cuda":
         reason = cuda_failure() or "no CUDA device was usable"
         return _warn("speech", f"{summary}; the GPU was not used: {reason}", **meta)
@@ -457,6 +508,7 @@ def build_manager(*, quick: bool = False, sound: bool = False) -> HealthCheckMan
     manager = HealthCheckManager(check_timeout=10.0)
     manager.register_check("python", check_python)
     manager.register_check("dependencies", check_dependencies, timeout=60.0)
+    manager.register_check("local_assets", check_local_assets, timeout=60.0)
     manager.register_check("ollama", check_ollama)
     if not quick:
         manager.register_check("model", check_model, timeout=180.0)
@@ -486,7 +538,16 @@ def run(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print the results as JSON")
     args = parser.parse_args(argv)
 
-    health = asyncio.run(build_manager(quick=args.quick, sound=args.sound).check_health(use_cache=False, sequential=True))
+    previous = os.environ.get("AGENT_GURU_NO_DOWNLOAD")
+    os.environ["AGENT_GURU_NO_DOWNLOAD"] = "1"
+    try:
+        manager = build_manager(quick=args.quick, sound=args.sound)
+        health = asyncio.run(manager.check_health(use_cache=False, sequential=True))
+    finally:
+        if previous is None:
+            os.environ.pop("AGENT_GURU_NO_DOWNLOAD", None)
+        else:
+            os.environ["AGENT_GURU_NO_DOWNLOAD"] = previous
     if args.json:
         print(json.dumps(health.to_dict(), indent=2, default=str))  # noqa: T201  the command's output
     else:

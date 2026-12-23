@@ -87,8 +87,8 @@ Fixes applied in this revision (all verified - see notes inline):
        per phrase and never released it. pyttsx3 wraps a native OS TTS
        driver (espeak/sapi5/nsss); repeatedly instantiating without
        stopping it is a known resource leak and, on some drivers, a source
-       of hangs on the *next* init in the same process. Fixed to build one
-       engine once and reuse + explicitly stop() it.
+       of hangs on the next call. Reuse the reply voice's bounded synthesis
+       process so a stalled driver cannot block startup indefinitely.
 
     7. Known, NOT silently papered over: Kokoro's shipped voice set
        (af_*/am_*/bf_*/bm_* etc.) has no dedicated Hindi/Hinglish voice.
@@ -202,7 +202,7 @@ class FillerResponseCache:
         # initialize() rather than once-per-phrase (fix #2).
         self._kokoro: object | None = None
         self._kokoro_unavailable: bool = False
-        self._pyttsx3_engine: object | None = None
+        self._pyttsx3_engine = None
         self._pyttsx3_unavailable: bool = False
 
     # ------------------------------------------------------------------
@@ -403,68 +403,27 @@ class FillerResponseCache:
             logger.debug("Kokoro synthesis failed for %r", text, exc_info=True)
             return None
 
-    def _get_pyttsx3_engine(self):
-        """Build (once) and return the shared pyttsx3 engine, or None.
-
-        FIX: previously a new pyttsx3.init() engine was created per phrase
-        and never stopped - a resource leak, and on some native drivers a
-        source of hangs on the next init() in the same process. Built once
-        here and reused.
-        """
+    def _synthesize_pyttsx3(self, text: str) -> _FillerClip | None:
+        """Keep SAPI's event loop out of the startup worker, as for spoken replies."""
         if self._pyttsx3_unavailable:
             return None
-        if self._pyttsx3_engine is not None:
-            return self._pyttsx3_engine
         try:
-            import pyttsx3
+            from Agent_Guru.speech.models import PersonalityType
+            from Agent_Guru.speech.tts.tts_engine import _Pyttsx3Engine, _wav_to_array
 
-            engine = pyttsx3.init()
-            engine.setProperty("rate", 180)
-            self._pyttsx3_engine = engine
-            return engine
+            if self._pyttsx3_engine is None:
+                engine = _Pyttsx3Engine()
+                if not engine.initialize():
+                    self._pyttsx3_unavailable = True
+                    return None
+                self._pyttsx3_engine = engine
+            wav = self._pyttsx3_engine.synthesize(text, PersonalityType.GURU, speech_rate=180 / 160)
+            samples, rate = _wav_to_array(wav)
+            if np.isfinite(samples).all() and np.any(samples):
+                return samples, rate
         except Exception:
-            logger.info(
-                "FillerCache: pyttsx3 unavailable - will use beep fallback",
-                exc_info=True,
-            )
-            self._pyttsx3_unavailable = True
-            return None
-
-    def _synthesize_pyttsx3(self, text: str) -> _FillerClip | None:
-        """Synthesize one phrase with the shared pyttsx3 engine (fallback).
-
-        Returns (samples, sample_rate), or None on failure for this phrase.
-        """
-        engine = self._get_pyttsx3_engine()
-        if engine is None:
-            return None
-
-        import tempfile
-
-        tmp_path: str | None = None
-        try:
-            import soundfile as sf
-
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                tmp_path = f.name
-
-            engine.save_to_file(text, tmp_path)
-            engine.runAndWait()
-
-            data, sample_rate = sf.read(tmp_path, dtype="float32")
-            return np.asarray(data, dtype=np.float32), int(sample_rate)
-        except Exception:
-            logger.debug("pyttsx3 synthesis failed for %r", text, exc_info=True)
-            return None
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    # Best-effort cleanup of our own temp file in a finally
-                    # block. Raising here would replace the real synthesis
-                    # result (or the real error) with a cleanup error.
-                    pass
+            logger.debug("Filler voice synthesis failed", exc_info=True)
+        return None
 
     def _generate_beep(self, duration_s: float = 0.15) -> np.ndarray:
         """Generate a short sine-wave beep as ultimate fallback.

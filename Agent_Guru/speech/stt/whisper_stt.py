@@ -17,7 +17,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +36,13 @@ from Agent_Guru.speech.exceptions import GuruSpeechError
 from Agent_Guru.speech.models import TranscriptionResult, TranscriptionSegment
 
 logger = logging.getLogger(__name__)
+
+try:
+    from huggingface_hub.errors import LocalEntryNotFoundError
+except ImportError:
+    _CACHE_MISS: tuple[type[Exception], ...] = ()
+else:
+    _CACHE_MISS = (LocalEntryNotFoundError,)
 
 # faster_whisper's array-input path (as opposed to file-path input, which
 # has its own internal decode/resample step) requires audio to already be
@@ -214,6 +221,10 @@ def cuda_trial() -> Generator[None, None, None]:
             raise RuntimeError(msg)
         try:
             yield
+        except _CACHE_MISS:
+            # A cache miss happens before CTranslate2 touches the GPU. An
+            # absent wake model must not disable CUDA for the command model.
+            raise
         except Exception as exc:
             _cuda_failure = f"{type(exc).__name__}: {exc}"
             raise
@@ -232,6 +243,27 @@ def prepare_cuda_runtime() -> int:
         return 0
     _add_nvidia_runtime_to_path()
     return _cuda_device_count()
+
+
+def missing_model_files(folder: Path) -> list[str]:
+    """A missing tokenizer can make faster-whisper consult the network even for a local path."""
+    return [name for name in ("model.bin", "config.json", "tokenizer.json")
+            if not (folder / name).is_file() or not (folder / name).stat().st_size]
+
+
+def load_whisper_model(
+    factory: Callable[..., WhisperModel], model_id: str, device: str, compute_type: str,
+) -> WhisperModel:
+    """Use the same offline policy for wake detection and command transcription."""
+    try:
+        return factory(model_id, device=device, compute_type=compute_type, local_files_only=True)
+    except _CACHE_MISS:
+        if any(
+            os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+            for name in ("AGENT_GURU_NO_DOWNLOAD", "HF_HUB_OFFLINE")
+        ) or Path(model_id).is_dir():
+            raise
+        return factory(model_id, device=device, compute_type=compute_type)
 
 
 class WhisperTranscriber:
@@ -329,6 +361,13 @@ class WhisperTranscriber:
                 )
                 raise GuruSpeechError(msg)
             model_id = self.model_path or self.model_size
+            if self.model_path:
+                try:
+                    missing = missing_model_files(Path(self.model_path))
+                except OSError as exc:
+                    raise GuruSpeechError("Cannot read the configured Whisper model directory") from exc
+                if missing:
+                    raise GuruSpeechError("Configured Whisper directory needs " + ", ".join(missing))
             requested = self.device
             reason = ""
             if requested in ("auto", "cuda"):
@@ -354,14 +393,7 @@ class WhisperTranscriber:
     @staticmethod
     def _construct(model_id: str, device: str, compute_type: str) -> WhisperModel:
         """Build the model from the local cache, downloading only if it is not there."""
-        try:
-            # Try local cache first - no HuggingFace ping
-            return WhisperModel(
-                model_id, device=device, compute_type=compute_type, local_files_only=True
-            )
-        except Exception:
-            # Model not cached yet - allow download, then it's cached forever
-            return WhisperModel(model_id, device=device, compute_type=compute_type)
+        return load_whisper_model(WhisperModel, model_id, device, compute_type)
 
     def _load_on_gpu(self, model_id: str) -> tuple[WhisperModel | None, str]:
         """Load on CUDA and prove it works, or return None and the reason.

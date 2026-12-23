@@ -154,9 +154,10 @@ class TestSpeechEngine:
         return SpeechEngine()
     
     @pytest.fixture
-    def initialized_engine(self) -> SpeechEngine:
+    def initialized_engine(self, request: pytest.FixtureRequest) -> SpeechEngine:
         """Create and initialize speech engine."""
         engine = SpeechEngine()
+        request.addfinalizer(engine.shutdown)
         engine.initialize()
         return engine
     

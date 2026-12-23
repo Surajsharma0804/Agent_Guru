@@ -52,6 +52,7 @@ KNOWN_SETTINGS: dict[str, str] = {
     "AGENT_GURU_STT_TIMEOUT": "seconds",
     "AGENT_GURU_STT_PROMPT": "text",
     "AGENT_GURU_STT_DEVICE": "text",
+    "AGENT_GURU_STT_MODEL_PATH": "path",
     "AGENT_GURU_STT_COMPUTE_TYPE": "text",
     "AGENT_GURU_TTS_TIMEOUT": "seconds",
     "AGENT_GURU_LLM_TIMEOUT": "seconds",

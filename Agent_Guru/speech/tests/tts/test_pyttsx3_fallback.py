@@ -23,6 +23,28 @@ from Agent_Guru.speech.tts import tts_engine
 from Agent_Guru.speech.tts.tts_engine import _Pyttsx3Engine
 
 
+def test_filler_startup_uses_bounded_voice_and_rejects_silence(monkeypatch):
+    import numpy as np
+
+    from Agent_Guru.speech import filler_response
+
+    cache = filler_response.FillerResponseCache()
+    monkeypatch.setattr(cache, "_get_kokoro_engine", lambda: None)
+    monkeypatch.setattr(filler_response, "_FILLER_PHRASES", {"english": ["one", "two", "silent"]})
+    monkeypatch.setitem(sys.modules, "pyttsx3", None)
+    monkeypatch.setattr(_Pyttsx3Engine, "initialize", lambda self: True)
+
+    def render(self, text, personality, speech_rate):
+        samples = np.sin(np.arange(800) * 0.2) if text != "silent" else np.zeros(800)
+        return tts_engine._array_to_wav(samples * 0.5, 16000)
+
+    monkeypatch.setattr(_Pyttsx3Engine, "synthesize", render)
+    cache.initialize()
+    assert len(cache._cache["english"]) == 2
+    for samples, rate in cache._cache["english"]:
+        assert rate == 16000 and np.max(np.abs(samples)) > 0.4
+
+
 def _engine_with_voices() -> _Pyttsx3Engine:
     engine = _Pyttsx3Engine()
     if not engine.initialize():
@@ -143,3 +165,16 @@ def test_a_failed_child_gives_silence_not_an_exception(monkeypatch):
     engine._engine = object()
     monkeypatch.setattr(tts_engine, "_PYTTSX3_SCRIPT", "import sys\nsys.exit(3)\n")
     assert engine.synthesize("Hi.", PersonalityType.GURU) == tts_engine._silence_wav("Hi.")  # nosec B101
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_array_synthesis_reports_missing_or_silent_fallback(monkeypatch, available):
+    from Agent_Guru.speech import cloud_speech
+
+    monkeypatch.setattr(cloud_speech, "synthesize", lambda *args: None)
+    engine = tts_engine.CoquiTTSEngine()
+    engine._use_kokoro = False
+    monkeypatch.setattr(engine._pyttsx3, "initialize", lambda: available)
+    monkeypatch.setattr(engine._pyttsx3, "synthesize", lambda *args: tts_engine._silence_wav("test"))
+    with pytest.raises(tts_engine.TTSError):
+        engine.synthesize_to_array("test")

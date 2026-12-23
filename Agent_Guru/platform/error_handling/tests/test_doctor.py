@@ -123,7 +123,9 @@ def _fake_speech(monkeypatch, heard, device="cuda", fail_cuda=None):
 
 async def test_speech_that_comes_back_right_on_the_gpu_is_ok(monkeypatch):
     _fake_speech(monkeypatch, "The quick brown fox jumps over the lazy dog.")
-    assert (await doctor.check_speech()).status is HealthStatus.HEALTHY  # nosec B101
+    result = await doctor.check_speech()
+    assert result.status is HealthStatus.HEALTHY  # nosec B101
+    assert "Kokoro" not in result.message
 
 
 async def test_speech_on_the_cpu_warns_and_says_why(monkeypatch):
@@ -249,6 +251,26 @@ def test_agent_guru_doctor_runs_the_doctor_not_the_assistant(monkeypatch):
     with pytest.raises(SystemExit) as exit_info:
         entry._run()
     assert exit_info.value.code == 0 and called == [["--quick"]]  # nosec B101
+
+
+async def test_local_assets_report_complete_snapshots_and_invalid_selection(monkeypatch, tmp_path):
+    from huggingface_hub import constants
+
+    folder = tmp_path / "models--Systran--faster-whisper-medium" / "snapshots" / "abc"
+    folder.mkdir(parents=True)
+    for name in ("model.bin", "config.json", "tokenizer.json"):
+        (folder / name).write_bytes(b"fixture")
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setenv("AGENT_GURU_STT_MODEL_PATH", str(tmp_path / "missing"))
+    result = await doctor.check_local_assets()
+    assert result.status == HealthStatus.UNHEALTHY
+    assert "medium" in result.message and "model.bin" in result.message
+    monkeypatch.setenv("AGENT_GURU_STT_MODEL_PATH", str(folder))
+    monkeypatch.setattr("Agent_Guru.reasoning.memory.embedding._onnx_folder", lambda name: tmp_path / "missing")
+    monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", lambda *args, **kwargs: None)
+    result = await doctor.check_local_assets()
+    assert result.status == HealthStatus.DEGRADED
+    assert "MiniLM" in result.message and "MPNet" in result.message
 
 
 def test_the_quick_doctor_skips_only_the_model_loading_checks():

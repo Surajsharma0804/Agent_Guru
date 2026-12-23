@@ -85,8 +85,10 @@ class WakeWordConfig:
 @dataclass
 class STTConfig:
     """Speech-to-text configuration."""
-    model_size: str = "base"  # base fits in ~300MB VRAM, already cached - no HuggingFace download needed
-    model_path: str | None = None
+    model_size: str = "base"
+    model_path: str | None = field(
+        default_factory=lambda: os.environ.get("AGENT_GURU_STT_MODEL_PATH", "").strip() or None,
+    )
     # None picks per device: int8_float16 on the GPU (213 MiB for base,
     # against 232 MiB for float16 at the same speed, measured on an RTX 2050
     # where gemma4 leaves ~147 MiB spare), float32 on the CPU.

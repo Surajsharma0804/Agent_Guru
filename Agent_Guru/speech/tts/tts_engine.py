@@ -396,7 +396,7 @@ class KokoroTTSEngine:
             for url, path in ((_MODEL_URL, _MODEL_PATH), (_VOICES_URL, _VOICES_PATH)):
                 found = problems(path, _PINS_BY_NAME[path.name])
                 if found:
-                    logger.warning("Kokoro: %s; fetching the pinned file", found)
+                    logger.warning("Kokoro: %s", found)
                     _download(url, path)
         verify_kokoro_files(directory)
 
@@ -872,8 +872,15 @@ class CoquiTTSEngine:
         # pyttsx3 fallback → convert WAV bytes to array
         if not self._pyttsx3_ready:
             self._pyttsx3_ready = self._pyttsx3.initialize()
+        if not self._pyttsx3_ready:
+            msg = "No speech synthesis backend is available"
+            raise TTSError(msg)
         wav_bytes = self._pyttsx3.synthesize(text, personality, speech_rate, volume)
-        return _wav_to_array(wav_bytes)
+        audio, rate = _wav_to_array(wav_bytes)
+        if volume and (not np.any(audio) or not np.isfinite(audio).all()):
+            msg = "Speech synthesis returned silent or invalid audio"
+            raise TTSError(msg)
+        return audio, rate
 
     def get_voice_info(self, personality: PersonalityType) -> dict[str, Any]:
         """Return voice metadata."""

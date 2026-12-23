@@ -16,6 +16,85 @@ from Agent_Guru.speech.models import TranscriptionResult, TranscriptionSegment
 from Agent_Guru.speech.exceptions import GuruSpeechError
 
 
+def test_offline_cache_miss_never_retries_online(monkeypatch):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from Agent_Guru.speech.stt import whisper_stt
+
+    calls = []
+
+    def missing(model_id, **kwargs):
+        calls.append(kwargs.get("local_files_only", False))
+        raise LocalEntryNotFoundError(model_id)
+
+    monkeypatch.setenv("AGENT_GURU_NO_DOWNLOAD", "1")
+    monkeypatch.setattr(whisper_stt, "WhisperModel", missing)
+    with pytest.raises(LocalEntryNotFoundError):
+        WhisperTranscriber._construct("base", "cpu", "int8")
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("cache_miss", [False, True])
+def test_only_a_cache_miss_can_retry_online(monkeypatch, cache_miss):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from Agent_Guru.speech.stt import whisper_stt
+
+    calls = []
+
+    def construct(model_id, **kwargs):
+        calls.append(kwargs.get("local_files_only", False))
+        if not cache_miss:
+            raise RuntimeError("CUDA initialization failed")
+        if calls[-1]:
+            raise LocalEntryNotFoundError(model_id)
+        return model_id
+
+    monkeypatch.delenv("AGENT_GURU_NO_DOWNLOAD", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setattr(whisper_stt, "WhisperModel", construct)
+    if cache_miss:
+        assert WhisperTranscriber._construct("tiny", "cuda", "int8") == "tiny"
+        assert calls == [True, False]
+    else:
+        with pytest.raises(RuntimeError, match="CUDA initialization failed"):
+            WhisperTranscriber._construct("tiny", "cuda", "int8")
+        assert calls == [True]
+
+
+def test_missing_wake_model_keeps_cuda_available_for_commands(monkeypatch):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from Agent_Guru.speech.stt import whisper_stt
+
+    monkeypatch.setattr(whisper_stt, "_cuda_failure", None)
+    monkeypatch.setattr(whisper_stt, "_cuda_device_count", lambda: 1)
+    with pytest.raises(LocalEntryNotFoundError), whisper_stt.cuda_trial():
+        raise LocalEntryNotFoundError("tiny is not cached")
+    assert whisper_stt.prepare_cuda_runtime() == 1
+    with whisper_stt.cuda_trial():
+        assert whisper_stt._cuda_failure is None
+
+
+def test_incomplete_local_path_never_reaches_whisper(monkeypatch, tmp_path):
+    from Agent_Guru.speech.stt import whisper_stt
+
+    calls = []
+    monkeypatch.setattr(whisper_stt, "WhisperModel", lambda *a, **kw: calls.append(a))
+    transcriber = WhisperTranscriber(model_path=str(tmp_path), device="cpu")
+    with pytest.raises(GuruSpeechError, match="model.bin"):
+        transcriber._load_model()
+    assert calls == []
+
+
+def test_native_speech_uses_explicit_local_model(monkeypatch, tmp_path):
+    from Agent_Guru.speech.config import STTConfig
+
+    monkeypatch.setenv("AGENT_GURU_STT_MODEL_PATH", str(tmp_path))
+    assert STTConfig().model_path == str(tmp_path)
+    assert STTConfig(model_path="explicit").model_path == "explicit"
+
+
 class TestWhisperTranscriber:
     """Test suite for WhisperTranscriber."""
     
