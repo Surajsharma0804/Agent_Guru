@@ -21,11 +21,6 @@ from Agent_Guru.reasoning.models.memory import (
     TaskMemory,
 )
 
-# Building a MemoryRetriever/EmbeddingGenerator loads a 420 MB
-# sentence-transformer. Warm it once per session, in fixture setup, so no
-# individual test is charged the load inside its own timeout budget.
-pytestmark = pytest.mark.usefixtures("warm_embedding_model")
-
 
 class TestImportanceScoring:
     """Tests for compute_importance_score method."""
@@ -189,6 +184,7 @@ class TestImportanceScoring:
 class TestMemoryPruning:
     """Tests for prune_memories method."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_prune_low_importance_memories(self):
         """Test that low-importance memories are pruned."""
         retriever = MemoryRetriever()
@@ -227,6 +223,7 @@ class TestMemoryPruning:
         assert high_importance.memory_id in retriever.memories  # nosec B101
         assert low_importance.memory_id not in retriever.memories  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_prune_respects_minimum_count(self):
         """Test that pruning respects keep_minimum parameter."""
         retriever = MemoryRetriever()
@@ -253,6 +250,7 @@ class TestMemoryPruning:
         assert retriever.get_memory_count("user_123") == 3  # nosec B101
         assert pruned == 2  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_prune_protects_high_importance(self):
         """Test that high-importance memories are protected from pruning."""
         retriever = MemoryRetriever()
@@ -298,6 +296,7 @@ class TestMemoryPruning:
         assert low_importance.memory_id not in retriever.memories  # nosec B101
         assert pruned == 1  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_prune_by_age_limit(self):
         """Test that memories older than max_age_days are pruned."""
         retriever = MemoryRetriever()
@@ -331,6 +330,7 @@ class TestMemoryPruning:
         assert recent.memory_id in retriever.memories  # nosec B101
         assert old.memory_id not in retriever.memories  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_prune_only_user_memories(self):
         """Test that pruning only affects specified user's memories."""
         retriever = MemoryRetriever()
@@ -385,6 +385,7 @@ class TestMemoryPruning:
         with pytest.raises(ValueError, match="max_age_days"):
             retriever.prune_memories("user_123", max_age_days=0)
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_prune_no_memories_below_minimum(self):
         """Test that pruning returns 0 when memory count is below minimum."""
         retriever = MemoryRetriever()
@@ -410,6 +411,7 @@ class TestMemoryPruning:
 class TestUserMemoryControl:
     """Tests for user control over memory deletion."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_delete_memory_success(self):
         """Test successful deletion of a specific memory."""
         retriever = MemoryRetriever()
@@ -438,6 +440,7 @@ class TestUserMemoryControl:
 
         assert deleted is False  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_delete_memory_unauthorized(self):
         """Test that users can only delete their own memories."""
         retriever = MemoryRetriever()
@@ -457,6 +460,7 @@ class TestUserMemoryControl:
         assert deleted is False  # nosec B101
         assert memory.memory_id in retriever.memories  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_delete_memories_by_type(self):
         """Test deletion of all memories of a specific type."""
         retriever = MemoryRetriever()
@@ -489,6 +493,7 @@ class TestUserMemoryControl:
         assert retriever.get_memory_count("user_123") == 1  # nosec B101
         assert semantic.memory_id in retriever.memories  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_delete_memories_by_type_only_user(self):
         """Test that deletion by type only affects specified user."""
         retriever = MemoryRetriever()
@@ -521,6 +526,7 @@ class TestUserMemoryControl:
         assert user2_memory.memory_id in retriever.memories  # nosec B101
 
 
+@pytest.mark.usefixtures("warm_retrieval_model")
 class TestRetrievalCountTracking:
     """Tests for retrieval count tracking in retrieve method."""
 
@@ -593,6 +599,7 @@ class TestRetrievalCountTracking:
         assert score1 > score2  # nosec B101
 
 
+@pytest.mark.usefixtures("warm_retrieval_model")
 class TestEmbeddingsRebuild:
     """Tests for embeddings array rebuild after deletion."""
 
@@ -623,6 +630,7 @@ class TestEmbeddingsRebuild:
         assert retriever.embeddings.shape[0] == 4  # nosec B101
         assert retriever.embeddings.shape[1] == 768  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_embeddings_none_after_delete_all(self):
         """Test that embeddings is None after deleting all memories."""
         retriever = MemoryRetriever()

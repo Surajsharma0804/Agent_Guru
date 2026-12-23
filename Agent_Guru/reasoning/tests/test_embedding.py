@@ -27,12 +27,8 @@ from hypothesis import strategies as st
 
 from Agent_Guru.reasoning.memory.embedding import EmbeddingGenerator
 
-# Building a MemoryRetriever/EmbeddingGenerator loads a 420 MB
-# sentence-transformer. Warm it once per session, in fixture setup, so no
-# individual test is charged the load inside its own timeout budget.
-pytestmark = pytest.mark.usefixtures("warm_embedding_model")
 
-
+@pytest.mark.usefixtures("warm_embedding_model")
 class TestEmbeddingGenerator:
     """Unit tests for EmbeddingGenerator."""
 
@@ -179,6 +175,7 @@ class TestEmbeddingGenerator:
             assert 0.99 <= norm <= 1.01  # nosec B101
 
 
+@pytest.mark.usefixtures("warm_embedding_model")
 class TestEmbeddingGeneratorProperties:
     """Property-based tests for EmbeddingGenerator.
 
@@ -187,7 +184,8 @@ class TestEmbeddingGeneratorProperties:
     """
 
     @pytest.fixture(scope="class")
-    def shared_generator(self):
+    @staticmethod
+    def shared_generator():
         """Create a single shared generator for all property tests."""
         return EmbeddingGenerator()
 
@@ -353,6 +351,7 @@ class TestEmbeddingGeneratorProperties:
         assert 0.99 <= similarity <= 1.0  # nosec B101
 
 
+@pytest.mark.usefixtures("warm_embedding_model")
 class TestEmbeddingGeneratorIntegration:
     """Integration tests for EmbeddingGenerator."""
 
@@ -475,7 +474,9 @@ class TestModelLoadUsesTheCacheFirst:
         calls.load("stand-in/model", "cpu")
         assert calls.made == [{"name": "stand-in/model", "local_files_only": True}]  # nosec B101
 
-    def test_a_model_not_on_disk_is_still_downloaded(self, calls):
+    def test_a_model_not_on_disk_is_still_downloaded(self, calls, monkeypatch):
+        for key in ("AGENT_GURU_NO_DOWNLOAD", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+            monkeypatch.delenv(key, raising=False)
         calls.stand_in.cached_on_disk = False
         calls.load("stand-in/model", "cpu")
         assert calls.made == [  # nosec B101

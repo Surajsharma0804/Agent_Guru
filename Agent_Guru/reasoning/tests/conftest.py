@@ -41,51 +41,29 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-_EMBEDDING_MODEL_WARMED = False
-
-
-def _warm_embedding_model_once() -> None:
-    """Load the sentence-transformer embedding model, at most once."""
-    global _EMBEDDING_MODEL_WARMED
-    if _EMBEDDING_MODEL_WARMED:
-        return
+def warm_minilm() -> None:
     from Agent_Guru.reasoning.memory.embedding import EmbeddingGenerator
 
     EmbeddingGenerator()
-    _EMBEDDING_MODEL_WARMED = True
+
+
+def warm_mpnet() -> None:
+    from Agent_Guru.reasoning.memory_retriever import MemoryRetriever
+
+    _ = MemoryRetriever().embedding_model
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
-    """Warm the embedding model after collection, before any test starts.
+    """Keep each cold model load outside the first dependent test's timeout."""
+    for fixture, load in (("warm_embedding_model", warm_minilm), ("warm_retrieval_model", warm_mpnet)):
+        if any(fixture in item.fixturenames for item in session.items):
+            _warm_before_tests(session, fixture, load)
 
-    TIMEOUT FIX: the warm-up used to live entirely in the session fixture
-    below. pytest-timeout's budget covers the whole runtest protocol - setup
-    included - so the fixture's 420 MB model load was still charged against
-    the FIRST dependent test's 30 s allowance. It had merely moved the cost
-    from "whichever test constructed a retriever first" to "whichever test
-    runs first", which is the same failure with a more predictable victim: on
-    a cold Hugging Face cache or a machine already busy running another suite,
-    the load overran 30 s, the session fixture raised, and pytest replayed
-    that cached exception as "ERROR at setup" for every single test in every
-    opted-in module - 68 of them in one observed run.
 
-    Collection hooks run outside any test's timeout window, so doing the load
-    here removes it from the budget entirely. It stays opt-in: the model is
-    only loaded when some collected test actually asked for the fixture, so
-    suites that never touch memory pay nothing.
-
-    A warm-up failure must degrade, never abort. An exception raised from a
-    collection hook becomes an INTERNALERROR: pytest stops the whole session
-    and never prints the collection-error summary, so one broken dependency
-    hides every other problem in the run. The failure is logged and
-    collection continues. The warm_embedding_model fixture below retries the
-    load, so tests that genuinely need the model still fail on their own
-    with the real exception, while everything else runs and reports.
-    """
-    if not any("warm_embedding_model" in item.fixturenames for item in session.items):
-        return
+def _warm_before_tests(session: pytest.Session, fixture: str, load: Any) -> None:
+    """A missing model must not abort collection or hide unrelated failures."""
     try:
-        _warm_embedding_model_once()
+        load()
     except Exception as exc:
         root = exc
         while root.__cause__ is not None:
@@ -95,7 +73,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             detail += f" (caused by {type(root).__name__}: {root})"
         message = (
             f"Embedding model warm-up failed during collection - {detail}. "
-            "Tests using warm_embedding_model will retry the load and report "
+            f"Tests using {fixture} will retry the load and report "
             "the failure themselves; all other tests run normally."
         )
         logger.warning(message)
@@ -108,25 +86,12 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 
 @pytest.fixture(scope="session")
 def warm_embedding_model():
-    """Ensure the sentence-transformer embedding model is loaded.
+    warm_minilm()
 
-    The FIRST MemoryRetriever()/EmbeddingGenerator() in a process loads a
-    420 MB sentence-transformer (~11 s warm, longer on a cold Hugging Face
-    cache). Whichever test happened to construct one first was charged that
-    cost inside its own 30 s budget and failed with
-    "Timeout (>30.0s) from pytest-timeout" - a failure that had nothing to do
-    with the code under test and that moved around as tests were reordered.
 
-    Modules that build memory components opt in with
-
-        pytestmark = pytest.mark.usefixtures("warm_embedding_model")
-
-    pytest_collection_finish above normally does the load before any test
-    starts. This fixture is the backstop for the cases that hook cannot cover
-    - a test that requests the fixture dynamically, or a run where the hook
-    did not fire - and is a no-op once the model is loaded.
-    """
-    _warm_embedding_model_once()
+@pytest.fixture(scope="session")
+def warm_retrieval_model():
+    warm_mpnet()
 
 
 # ---------------------------------------------------------------------------

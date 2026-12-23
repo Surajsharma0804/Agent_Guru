@@ -29,11 +29,6 @@ import pytest
 from Agent_Guru.reasoning.memory_retriever import MemoryRetriever
 from Agent_Guru.reasoning.models.memory import EpisodicMemory
 
-# Building a MemoryRetriever/EmbeddingGenerator loads a 420 MB
-# sentence-transformer. Warm it once per session, in fixture setup, so no
-# individual test is charged the load inside its own timeout budget.
-pytestmark = pytest.mark.usefixtures("warm_embedding_model")
-
 EMBEDDING_DIM = 768
 
 
@@ -173,6 +168,7 @@ class TestStoreScaling:
 class TestStoreMany:
     """store_many() batches embedding inference and keeps store()'s contract."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_stores_all_memories(self, retriever: MemoryRetriever):
         memories = [_memory(i, with_embedding=False) for i in range(25)]
         retriever.store_many(memories)
@@ -187,6 +183,7 @@ class TestStoreMany:
         assert retriever.get_memory_count() == 0  # nosec B101
         assert retriever.embeddings is None  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_generates_embeddings_for_memories_without_one(self, retriever: MemoryRetriever):
         memories = [_memory(i, with_embedding=False) for i in range(4)]
         assert all(m.embedding is None for m in memories)  # nosec B101
@@ -224,6 +221,7 @@ class TestStoreMany:
 
         assert retriever.get_memory_count() == 0  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_mixed_batch_of_embedded_and_unembedded(self, retriever: MemoryRetriever):
         memories = [
             _memory(0),
@@ -240,6 +238,7 @@ class TestStoreMany:
             expected = np.array(memories[index].embedding, dtype=np.float32)
             assert np.allclose(retriever.embeddings[index], expected), index  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_batch_and_single_store_agree(self, retriever: MemoryRetriever):
         """Embedding a text in a batch must give the same vector as alone."""
         single = MemoryRetriever()

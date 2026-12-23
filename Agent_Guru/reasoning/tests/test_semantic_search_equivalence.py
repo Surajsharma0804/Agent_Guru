@@ -37,8 +37,6 @@ from Agent_Guru.reasoning.models.memory import (
 )
 from Agent_Guru.security.embedding_auth import RETRIEVAL_THRESHOLD, verify_embedding
 
-pytestmark = pytest.mark.usefixtures("warm_embedding_model")
-
 EMBEDDING_DIM = 768
 
 

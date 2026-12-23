@@ -34,11 +34,6 @@ from Agent_Guru.reasoning.models.memory import (
     TaskMemory,
 )
 
-# Building a MemoryRetriever/EmbeddingGenerator loads a 420 MB
-# sentence-transformer. Warm it once per session, in fixture setup, so no
-# individual test is charged the load inside its own timeout budget.
-pytestmark = pytest.mark.usefixtures("warm_embedding_model")
-
 # Memory validates user_id and content as non-blank. st.text() happily
 # produces " " and "\r", so those examples died in the model constructor
 # instead of reaching the property. Excluding separators and control
@@ -51,6 +46,7 @@ _NONBLANK = st.characters(
 class TestMemoryRetrieverInitialization:
     """Tests for MemoryRetriever initialization."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_initialization_defaults(self):
         """Test MemoryRetriever initialization with defaults."""
         retriever = MemoryRetriever()
@@ -94,6 +90,7 @@ class TestMemoryRetrieverInitialization:
 class TestMemoryStorage:
     """Tests for memory storage functionality."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_store_memory_basic(self):
         """Test storing a basic memory."""
         retriever = MemoryRetriever()
@@ -117,6 +114,7 @@ class TestMemoryStorage:
         assert retriever.embeddings is not None  # nosec B101
         assert retriever.embeddings.shape == (1, retriever.embedding_dim)  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_store_memory_generates_embedding(self):
         """Test that storing memory generates embedding if not provided."""
         retriever = MemoryRetriever()
@@ -147,6 +145,7 @@ class TestMemoryStorage:
         stored_memory = retriever.memories[memory.memory_id]
         assert stored_memory.embedding == embedding  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_store_multiple_memories(self):
         """Test storing multiple memories."""
         retriever = MemoryRetriever()
@@ -161,6 +160,7 @@ class TestMemoryStorage:
         assert len(retriever.memory_ids) == 5  # nosec B101
         assert retriever.embeddings.shape == (5, retriever.embedding_dim)  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_store_duplicate_memory_id_raises_error(self):
         """Test that storing memory with duplicate ID raises ValueError."""
         retriever = MemoryRetriever()
@@ -186,6 +186,7 @@ class TestMemoryStorage:
 
         assert "already exists" in str(exc_info.value)  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_store_different_memory_types(self):
         """Test storing different types of memories."""
         retriever = MemoryRetriever()
@@ -234,6 +235,7 @@ class TestMemoryStorage:
         assert isinstance(retriever.memories[task.memory_id], TaskMemory)  # nosec B101
 
 
+@pytest.mark.usefixtures("warm_retrieval_model")
 class TestSemanticSearch:
     """Tests for semantic search functionality."""
 
@@ -347,6 +349,7 @@ class TestSemanticSearch:
 class TestMemoryRanking:
     """Tests for memory ranking functionality."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_rank_memories_by_semantic_similarity(self):
         """Test that memories are ranked by semantic similarity."""
         retriever = MemoryRetriever()
@@ -369,6 +372,7 @@ class TestMemoryRanking:
         # Timer memory should rank higher
         assert ranked[0].memory_id == memory1.memory_id  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_rank_memories_by_recency(self):
         """Test that memories are ranked by recency."""
         retriever = MemoryRetriever()
@@ -398,6 +402,7 @@ class TestMemoryRanking:
         # Recent memory should rank higher (same content, different timestamps)
         assert ranked[0].memory_id == recent_memory.memory_id  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_rank_memories_by_importance(self):
         """Test that memories are ranked by importance (relevance_score)."""
         retriever = MemoryRetriever()
@@ -433,6 +438,7 @@ class TestMemoryRanking:
 
         assert ranked == []  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_rank_memories_combined_score(self):
         """Test that ranking uses combined score (semantic + recency + importance)."""
         retriever = MemoryRetriever()
@@ -468,6 +474,7 @@ class TestMemoryRanking:
 class TestMemoryRetrieval:
     """Tests for end-to-end memory retrieval."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_basic(self):
         """Test basic memory retrieval."""
         retriever = MemoryRetriever()
@@ -484,6 +491,7 @@ class TestMemoryRetrieval:
         assert len(results) == 1  # nosec B101
         assert results[0].memory_id == memory.memory_id  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_respects_max_results(self):
         """Test that retrieve respects max_results limit."""
         retriever = MemoryRetriever(max_results=3)
@@ -501,6 +509,7 @@ class TestMemoryRetrieval:
 
         assert len(results) == 3  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_custom_top_k(self):
         """Test retrieve with custom top_k parameter."""
         retriever = MemoryRetriever(max_results=5)
@@ -518,6 +527,7 @@ class TestMemoryRetrieval:
 
         assert len(results) == 2  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_with_memory_type_filter(self):
         """Test retrieve with memory type filtering."""
         retriever = MemoryRetriever()
@@ -556,6 +566,7 @@ class TestMemoryRetrieval:
 
         assert results == []  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_latency_budget(self):
         """Test that retrieve completes within 100ms latency budget."""
         retriever = MemoryRetriever()
@@ -582,6 +593,7 @@ class TestMemoryRetrieval:
 class TestRelevanceUpdate:
     """Tests for relevance score updates."""
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_update_relevance_basic(self):
         """Test updating relevance score."""
         retriever = MemoryRetriever()
@@ -608,6 +620,7 @@ class TestRelevanceUpdate:
 
         assert "not found" in str(exc_info.value)  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_update_relevance_invalid_score(self):
         """Test updating relevance with invalid score."""
         retriever = MemoryRetriever()
@@ -625,6 +638,7 @@ class TestRelevanceUpdate:
             retriever.update_relevance(memory.memory_id, 1.1)
         assert "between 0.0 and 1.0" in str(exc_info.value)  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_update_relevance_boundary_values(self):
         """Test updating relevance with boundary values."""
         retriever = MemoryRetriever()
@@ -641,6 +655,7 @@ class TestRelevanceUpdate:
         assert retriever.memories[memory.memory_id].relevance_score == 1.0  # nosec B101
 
 
+@pytest.mark.usefixtures("warm_retrieval_model")
 class TestUtilityMethods:
     """Tests for utility methods."""
 
@@ -768,6 +783,7 @@ class TestMemoryRetrieverProperties:
 
     @given(content=st.text(alphabet=_NONBLANK, min_size=1, max_size=100), user_id=st.text(alphabet=_NONBLANK, min_size=1, max_size=50))
     @settings(deadline=None, max_examples=50)  # Disable deadline, reduce examples
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_store_always_increases_count(self, content: str, user_id: str):
         """Property: Storing memory always increases count."""
         retriever = MemoryRetriever()
@@ -780,6 +796,7 @@ class TestMemoryRetrieverProperties:
 
     @given(relevance_score=st.floats(min_value=0.0, max_value=1.0))
     @settings(deadline=None, max_examples=50)  # Disable deadline, reduce examples
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_update_relevance_always_succeeds_with_valid_score(self, relevance_score: float):
         """Property: Valid relevance score always updates successfully."""
         retriever = MemoryRetriever()

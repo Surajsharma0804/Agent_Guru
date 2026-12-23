@@ -115,6 +115,56 @@ def test_an_install_with_the_onnx_export_never_loads_torch(tmp_path):
     assert "after-generate False False" in lines, run.stdout  # nosec B101
 
 
+def test_custom_encoder_dimension_is_still_checked_at_construction(monkeypatch):
+    from types import SimpleNamespace
+
+    from Agent_Guru.reasoning import memory_retriever
+
+    wrong = SimpleNamespace(get_embedding_dimension=lambda: 384)
+    monkeypatch.setattr(memory_retriever, "_load_model", lambda name, device: wrong)
+    with pytest.raises(ValueError, match="768-dimensional embeddings, got 384"):
+        memory_retriever.MemoryRetriever(model_name="custom")
+
+
+def test_precomputed_recall_works_offline_but_missing_text_encoder_is_explicit(monkeypatch):
+    import numpy as np
+    from Agent_Guru.reasoning import memory_retriever
+    from Agent_Guru.reasoning.models.memory import EpisodicMemory
+
+    def missing(name, device):
+        raise OSError("MPNet unavailable offline")
+
+    monkeypatch.setattr(memory_retriever, "_load_model", missing)
+    retriever = memory_retriever.MemoryRetriever()
+    vector = np.zeros(768, dtype=np.float32)
+    vector[0] = 1
+    memory = EpisodicMemory(content="tea", action_taken="test", result="ok", success=True,
+                            user_id="alice", embedding=vector.tolist())
+    retriever.store(memory)
+    assert retriever.semantic_search("tea", "alice", None, 1, query_embedding=vector)[0].memory_id == memory.memory_id
+    assert not retriever.semantic_search("tea", "bob", None, 1, query_embedding=vector)
+    with pytest.raises(OSError, match="MPNet unavailable"):
+        retriever.semantic_search("tea", "alice", None, 1)
+
+
+def test_offline_embedding_miss_never_starts_a_download(monkeypatch, tmp_path):
+    import types
+    from Agent_Guru.reasoning.memory import embedding
+
+    calls = []
+
+    def missing(name, **kwargs):
+        calls.append(kwargs.get("local_files_only", False))
+        raise OSError("cache miss")
+
+    monkeypatch.setenv("AGENT_GURU_NO_DOWNLOAD", "1")
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=missing))
+    monkeypatch.setattr(embedding, "_onnx_folder", lambda name: tmp_path)
+    with pytest.raises(OSError, match="offline"):
+        embedding._load_model("stand-in/offline", "cpu")
+    assert calls == [True]
+
+
 def test_without_the_export_the_sentence_transformers_route_is_unchanged(monkeypatch, tmp_path):
     import types
 

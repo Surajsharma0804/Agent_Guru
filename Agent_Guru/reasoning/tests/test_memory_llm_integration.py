@@ -31,11 +31,6 @@ from Agent_Guru.reasoning.models.memory import (
     TaskMemory,
 )
 
-# Building a MemoryRetriever/EmbeddingGenerator loads a 420 MB
-# sentence-transformer. Warm it once per session, in fixture setup, so no
-# individual test is charged the load inside its own timeout budget.
-pytestmark = pytest.mark.usefixtures("warm_embedding_model")
-
 
 def create_test_intent(
     intent_type: IntentType = IntentType.SET_TIMER,
@@ -121,6 +116,7 @@ class TestMemoryLLMIntegration:
         assert len(context.memory_ids) == 0  # nosec B101
         assert "timer" in context.query.lower()  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_for_reasoning_with_memories(self):
         """Test retrieve_for_reasoning with stored memories."""
         retriever = MemoryRetriever()
@@ -160,6 +156,7 @@ class TestMemoryLLMIntegration:
         assert len(context.memory_ids) == len(context.memories)  # nosec B101
         assert all(isinstance(mid, type(memory1.memory_id)) for mid in context.memory_ids)  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_for_reasoning_with_memory_types(self):
         """Test retrieve_for_reasoning with memory type filtering."""
         retriever = MemoryRetriever()
@@ -197,6 +194,7 @@ class TestMemoryLLMIntegration:
         assert len(context.memories) > 0  # nosec B101
         assert all(m.memory_type == MemoryType.EPISODIC for m in context.memories)  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_for_reasoning_latency(self):
         """Test that retrieve_for_reasoning meets latency budget."""
         retriever = MemoryRetriever()
@@ -427,6 +425,7 @@ class TestMemoryLLMIntegration:
 
         assert updated_count == 0  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_update_relevance_from_usage_with_memories(self):
         """Test update_relevance_from_usage with tracked memories."""
         retriever = MemoryRetriever()
@@ -468,6 +467,7 @@ class TestMemoryLLMIntegration:
         assert new_score1 > 0.5  # nosec B101
         assert new_score2 > 0.5  # nosec B101
 
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_update_relevance_from_usage_clamped(self):
         """Test that relevance scores are clamped to [0.0, 1.0]."""
         retriever = MemoryRetriever()

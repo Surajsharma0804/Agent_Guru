@@ -87,25 +87,6 @@ memory_type_strategy = st.sampled_from(
 )
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _warm_embedding_model():
-    """Load the sentence-transformer model once, before any property runs.
-
-    The FIRST MemoryRetriever() in a process loads the embedding model - 10.7 s
-    measured here, more on a cold Hugging Face cache because the weights are
-    fetched. Every property below constructed a MemoryRetriever inside the test
-    body, so Hypothesis's very first example paid that cost and tripped
-    pytest-timeout's 30 s budget; Hypothesis then reported it as
-    "FlakyFailure ... Failed on the first call but did not on a subsequent one"
-    and the properties never ran to completion.
-
-    Subsequent constructions are free (the model is process-cached), so warming
-    up in module setup - outside any example - is all that is needed. The
-    properties are unchanged and still construct their own retrievers.
-    """
-    MemoryRetriever()
-
-
 class TestMemoryLLMIntegrationProperties:
     """Property-based tests for MemoryLLMIntegration."""
 
@@ -145,6 +126,7 @@ class TestMemoryLLMIntegrationProperties:
         user_id=user_id_strategy,
     )
     @settings(deadline=None, max_examples=50)  # Disable deadline, reduce examples
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_retrieve_respects_max_memories(self, max_memories, intent, user_id):
         """Property: Retrieved memories never exceed max_memories limit.
 
@@ -263,6 +245,7 @@ class TestMemoryLLMIntegrationProperties:
         usage_count=st.integers(min_value=1, max_value=20),
     )
     @settings(deadline=None, max_examples=50)  # Disable deadline, reduce examples
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_relevance_updates_preserve_bounds(self, initial_score, boost_factor, usage_count):
         """Property: Relevance updates always preserve [0.0, 1.0] bounds.
 
@@ -405,6 +388,7 @@ class TestMemoryLLMIntegrationProperties:
         user_id=user_id_strategy,
     )
     @settings(deadline=None, max_examples=50)  # Disable deadline, reduce examples
+    @pytest.mark.usefixtures("warm_retrieval_model")
     def test_multiple_retrievals_maintain_consistency(self, retrieval_count, intent, user_id):
         """Property: Multiple retrievals maintain consistent behavior.
 

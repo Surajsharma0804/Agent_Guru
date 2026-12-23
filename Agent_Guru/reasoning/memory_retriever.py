@@ -32,6 +32,8 @@ import logging
 import threading
 import time
 from datetime import UTC, datetime
+from functools import cached_property
+from typing import Any
 from uuid import UUID
 
 import numpy as np
@@ -45,6 +47,8 @@ from Agent_Guru.reasoning.models.memory import Memory, MemoryType
 from Agent_Guru.security.embedding_auth import RETRIEVAL_THRESHOLD
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_MODEL = "sentence-transformers/all-mpnet-base-v2"
 
 
 class MemoryRetriever:
@@ -90,7 +94,7 @@ class MemoryRetriever:
 
     def __init__(
         self,
-        model_name: str = "sentence-transformers/all-mpnet-base-v2",
+        model_name: str = _DEFAULT_MODEL,
         max_results: int = 5,
         relevance_decay_days: int = 90,
         device: str = "cpu",
@@ -115,34 +119,13 @@ class MemoryRetriever:
             msg = f"relevance_decay_days must be >= 1, got {relevance_decay_days}"
             raise ValueError(msg)
 
-        # Initialize embedding model (GPU-accelerated if available).
-        # Shared through the process-wide cache in reasoning/memory/embedding.py
-        # rather than constructed here: this class loads all-mpnet-base-v2
-        # (768-dim, ~420 MB of weights) and constructing one per retriever
-        # re-read those weights from disk and held another full copy. The cache
-        # is keyed by (model_name, device), so this model and the 384-dim one
-        # EmbeddingGenerator uses coexist correctly.
-        self.embedding_model = _load_model(model_name, device)
-        # sentence-transformers renamed this to get_embedding_dimension() and
-        # the old spelling now emits a FutureWarning; the old name is still
-        # the only one present on older releases the project supports.
-        _dim_getter = getattr(
-            self.embedding_model,
-            "get_embedding_dimension",
-            None,
-        ) or self.embedding_model.get_sentence_embedding_dimension
-        self.embedding_dim = _dim_getter()
-
-        # Validate embedding dimension matches Memory model expectation (768)
-        if self.embedding_dim != 768:
-            msg = (
-                f"Embedding model must produce 768-dimensional embeddings, "
-                f"got {self.embedding_dim}. Use 'sentence-transformers/all-mpnet-base-v2' "
-                f"or another 768-dim model."
-            )
-            raise ValueError(
-                msg,
-            )
+        # Precomputed vectors, pruning and metadata operations do not need a
+        # text encoder. Custom models still need dimension validation up front.
+        self._model_name = model_name
+        self._device = device
+        self.embedding_dim = 768
+        if model_name != _DEFAULT_MODEL:
+            self.embedding_model = self._load_encoder()
 
         # Storage.
         #
@@ -199,6 +182,21 @@ class MemoryRetriever:
         # A real threading.Lock, actually held around each mutation, is the
         # correct primitive for real multi-thread safety.
         self._lock = threading.Lock()
+
+    @cached_property
+    def embedding_model(self) -> Any:
+        return self._load_encoder()
+
+    def _load_encoder(self) -> Any:
+        model = _load_model(self._model_name, self._device)
+        dimension = getattr(model, "get_embedding_dimension", None) or model.get_sentence_embedding_dimension
+        size = dimension()
+        if size != self.embedding_dim:
+            raise ValueError(
+                f"Embedding model must produce 768-dimensional embeddings, "
+                f"got {size}. Use '{_DEFAULT_MODEL}' or another 768-dim model."
+            )
+        return model
 
     # ------------------------------------------------------------------
     # Embedding-matrix maintenance (callers must already hold self._lock)

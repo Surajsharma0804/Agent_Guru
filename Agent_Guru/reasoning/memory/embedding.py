@@ -21,6 +21,7 @@ Version: 1.0.0
 """
 
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -199,7 +200,10 @@ def _load_model(model_name: str, device: str) -> Any:
             # no longer refreshed to a newer upstream revision by itself.
             try:
                 cached = SentenceTransformer(model_name, device=device, local_files_only=True)
-            except OSError:
+            except OSError as exc:
+                if any(os.environ.get(key, "").strip().lower() in {"1", "true", "yes", "on"}
+                       for key in ("AGENT_GURU_NO_DOWNLOAD", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")):
+                    raise OSError(f"Embedding model {model_name} unavailable offline. Check the local model cache.") from exc
                 logger.info("Model %s is not cached; downloading it", model_name)
                 cached = SentenceTransformer(model_name, device=device)
             _MODEL_CACHE[key] = cached
@@ -403,6 +407,9 @@ class EmbeddingGenerator:
             384
 
         """
+        dimension = getattr(self.model, "get_embedding_dimension", None)
+        if dimension is not None:
+            return dimension()
         return self.model.get_sentence_embedding_dimension()
 
     def compute_similarity(
