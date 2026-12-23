@@ -1,75 +1,35 @@
-# Git
-.git
-.gitignore
-.gitattributes
+# Only packaging inputs and runtime source belong in the build context.
+**
+!README.md
+!LICENSE
+!requirements-docker.txt
+!requirements-lock.txt
+!Agent_Guru/**/*.py
+!Agent_Guru/recipes/*.toml
+!Agent_Guru/reasoning/data/intent_patterns.yaml
 
-# Python
-__pycache__
-*.py[cod]
-*$py.class
-*.so
-.Python
-*.egg-info/
-dist/
-build/
-*.egg
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.hypothesis/
-htmlcov/
-.coverage
-coverage.xml
-
-# Virtual environments
-venv/
-env/
-ENV/
-agent_gpu/
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Documentation
-*.md
-docs/
-
-# CI/CD
-.github/
-.kiro/
-
-# Test files
-tests/
-*_test.py
-test_*.py
-
-# Development
-docker-compose.yml
-Dockerfile
-.dockerignore
-
-# Logs
-*.log
-
-# Database
-*.db
-*.sqlite
-*.sqlite3
-memory_db/
-
-# Assets
-assets/
-
-# Monitoring
-grafana/
-
-# Kubernetes
-k8s/
-
-# Misc
-.DS_Store
-Thumbs.db
+**/.git
+**/.git/**
+**/.env*
+**/.env*/**
+**/.venv
+**/.venv/**
+**/venv
+**/venv/**
+**/__pycache__
+**/tests
+**/tests/**
+**/test_*.py
+**/*_test.py
+**/*.db*
+**/*.sqlite*
+**/*.log*
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.p12
+**/*.onnx
+**/*.safetensors
+**/*.gguf
+**/*.pt
+**/*.bin

@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 
 # Configuration
 $ImageName = "agent-guru"
-$FullImage = "$Registry/$ImageName:$Version"
+$FullImage = "$Registry/${ImageName}:$Version"
 
 # Build arguments
 $BuildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -30,7 +30,7 @@ docker build `
   --build-arg VERSION="$Version" `
   --cache-from "$FullImage" `
   --tag "$FullImage" `
-  --tag "$Registry/$ImageName:latest" `
+  --tag "$Registry/${ImageName}:latest" `
   --file Dockerfile `
   .
 
@@ -51,7 +51,7 @@ if ($Push) {
     docker push "$FullImage"
     
     if ($Version -ne "latest") {
-        docker push "$Registry/$ImageName:latest"
+        docker push "$Registry/${ImageName}:latest"
     }
     
     Write-Host "Image pushed successfully!" -ForegroundColor Green
