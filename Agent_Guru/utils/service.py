@@ -159,16 +159,29 @@ def stop(wait_s: float = STOP_WAIT_S) -> tuple[bool, str]:
     if not running:
         return False, "Agent Guru is not running."
     pid = int(running["pid"])
-    request_stop()
-    deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline:
-        if not _alive(pid):
-            return True, "Agent Guru stopped."
-        time.sleep(0.25)
     import psutil
 
-    with contextlib.suppress(psutil.Error):
-        psutil.Process(pid).terminate()
+    try:
+        process = psutil.Process(pid)
+        if process.create_time() > running["started"]:
+            return False, "The service process changed. No stop request was sent."
+        if not process.is_running():
+            return True, "Agent Guru stopped."
+        request_stop()
+        try:
+            process.wait(timeout=wait_s)
+        except psutil.TimeoutExpired:
+            pass
+        if not process.is_running():
+            return True, "Agent Guru stopped."
+        process.terminate()
+        process.wait(timeout=5)
+        if process.is_running():
+            return False, "Agent Guru is still running."
+    except psutil.NoSuchProcess:
+        return True, "Agent Guru stopped."
+    except (psutil.Error, OSError):
+        return False, "Could not confirm that Agent Guru stopped."
     return True, f"Agent Guru did not stop within {wait_s:.0f} s and was ended; its last state may not be saved."
 
 

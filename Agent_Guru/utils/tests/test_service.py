@@ -94,3 +94,29 @@ def test_autostart_makes_and_removes_a_startup_shortcut(monkeypatch, tmp_path):
 def test_the_login_file_runs_the_assistant_from_the_project(monkeypatch):
     text = service.startup_file_text("/usr/bin/python3", "/home/me/Agent_Guru")
     assert "-m" in text and "Agent_Guru" in text and "/home/me/Agent_Guru" in text  # nosec B101
+
+
+@pytest.mark.parametrize("outcome", ["denied", "timeout", "still_running", "ended", "gone", "reused"])
+def test_stop_reports_only_confirmed_termination(monkeypatch, outcome):
+    from unittest.mock import Mock
+
+    import psutil
+
+    process = Mock()
+    process.create_time.return_value = 101 if outcome == "reused" else 90
+    process.is_running.return_value = outcome != "gone"
+    if outcome == "denied":
+        process.terminate.side_effect = psutil.AccessDenied(123)
+    if outcome == "timeout":
+        process.wait.side_effect = psutil.TimeoutExpired(1)
+    if outcome == "ended":
+        process.wait.side_effect = [psutil.TimeoutExpired(0), 0]
+        process.terminate.side_effect = lambda: setattr(process.is_running, "return_value", False)
+    monkeypatch.setattr(service, "state", lambda: {"pid": 123, "started": 100})
+    monkeypatch.setattr(service, "request_stop", Mock())
+    monkeypatch.setattr(psutil, "Process", lambda pid: process)
+    success, message = service.stop(wait_s=0)
+    assert success == (outcome in {"ended", "gone"})
+    assert ("was ended" in message) == (outcome == "ended")
+    if outcome in {"gone", "reused"}:
+        process.terminate.assert_not_called()
