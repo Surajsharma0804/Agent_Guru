@@ -1,237 +1,208 @@
-"""Optimized JSON serialization using orjson for 5-10x performance improvement.
-
-This module provides a drop-in replacement for the standard json module
-with significantly better performance for serialization/deserialization.
-
-Performance Comparison:
-    Standard json.dumps: ~100ms for 1MB data
-    orjson.dumps: ~10-20ms for 1MB data (5-10x faster)
-
-Usage:
-    # Instead of:
-    import json
-    data = json.dumps(obj)
-    obj = json.loads(data)
-
-    # Use:
-    from Agent_Guru.reasoning.utils.serialization import dumps, loads
-    data = dumps(obj)
-    obj = loads(data)
-"""
+"""UTF-8 JSON helpers for the reasoning engine."""
 
 import datetime
+import json
+import math
+import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC
+from dataclasses import fields, is_dataclass
+from enum import Enum
 from typing import Any
 
-try:
-    import orjson
+# Older callers can still inspect this flag. Backend selection is no longer configurable.
+HAS_ORJSON = False
 
-    HAS_ORJSON = True
-except ImportError:
-    import json
+# Keep the numeric option values used by existing callers without importing a native codec.
+_INDENT_2 = 1
+_NAIVE_UTC = 2
+_OMIT_MICROSECONDS = 8
+_SORT_KEYS = 32
+_STRICT_INTEGER = 64
+_UTC_Z = 128
+_APPEND_NEWLINE = 1024
+_SUPPORTED = (
+    _INDENT_2
+    | _NAIVE_UTC
+    | _OMIT_MICROSECONDS
+    | _SORT_KEYS
+    | _STRICT_INTEGER
+    | _UTC_Z
+    | _APPEND_NEWLINE
+)
 
-    HAS_ORJSON = False
+
+def _format_temporal(value: datetime.date | datetime.time, option: int) -> str:
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None and option & _NAIVE_UTC:
+            value = value.replace(tzinfo=datetime.UTC)
+    elif isinstance(value, datetime.time):
+        if value.tzinfo is not None:
+            raise TypeError("datetime.time must not have tzinfo set")
+    else:
+        return value.isoformat()
+
+    text = value.isoformat(timespec="seconds" if option & _OMIT_MICROSECONDS else "auto")
+    if option & _UTC_Z and text.endswith("+00:00"):
+        return text[:-6] + "Z"
+    return text
 
 
 def _default_serializer(obj: Any) -> Any:
-    """Default serializer for types not natively supported by orjson.
-
-    Handles:
-    - datetime objects -> ISO format strings
-    - UUID objects -> string representation
-    - Custom objects with __dict__ -> dictionary
-
-    Args:
-        obj: Object to serialize
-
-    Returns:
-        Serializable representation
-
-    Raises:
-        TypeError: If object cannot be serialized
-
-    """
-    if isinstance(obj, (datetime.datetime, datetime.date)):
-        return obj.isoformat()
-    if isinstance(obj, uuid.UUID):
-        return str(obj)
     if hasattr(obj, "__dict__"):
         return obj.__dict__
-    msg = f"Object of type {type(obj)} is not JSON serializable"
-    raise TypeError(msg)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 def dumps(obj: Any, *, default: Callable[[Any], Any] | None = None, option: int = 0) -> bytes:
-    """Serialize object to JSON bytes using orjson (5-10x faster than json.dumps).
+    """Encode compact UTF-8 JSON. Non-finite floats become null.
 
-    Args:
-        obj: Object to serialize
-        default: Custom serializer function for unsupported types
-        option: orjson options (e.g., orjson.OPT_INDENT_2 for pretty printing)
-
-    Returns:
-        JSON bytes
-
-    Example:
-        >>> data = {"name": "test", "value": 123}
-        >>> json_bytes = dumps(data)
-        >>> json_bytes
-        b'{"name":"test","value":123}'
-
+    Flags can be combined for indentation (1), naive UTC (2), omitting
+    microseconds (8), sorted keys (32), 53-bit integers (64), UTC Z (128)
+    and a trailing newline (1024). Unsupported options raise TypeError.
     """
-    if HAS_ORJSON:
-        serializer = default or _default_serializer
-        return orjson.dumps(obj, default=serializer, option=option)
-    # Fallback to standard json
-    serializer = default or _default_serializer
-    return json.dumps(obj, default=serializer).encode("utf-8")
+    if type(option) is not int or option & ~_SUPPORTED:
+        raise TypeError("Unsupported JSON serialization option")
+
+    convert = _default_serializer if default is None else default
+    active: set[int] = set()
+
+    # json's default callback never sees built-in numbers or dictionary keys.
+    # Check those values before the encoder can coerce keys or emit invalid JSON.
+    def prepare(value: Any) -> Any:
+        if value is None or isinstance(value, (str, bool)):
+            return value
+        if isinstance(value, int):
+            if not -(2**63) <= value < 2**64:
+                raise TypeError("Integer exceeds 64-bit range")
+            if option & _STRICT_INTEGER and abs(value) >= 2**53:
+                raise TypeError("Integer exceeds 53-bit range")
+            return value
+        if isinstance(value, float):
+            return value if math.isfinite(value) else None
+        if isinstance(value, (datetime.date, datetime.time)):
+            return _format_temporal(value, option)
+        if isinstance(value, uuid.UUID):
+            return str(value)
+
+        identity = id(value)
+        if identity in active:
+            raise TypeError("Circular reference in JSON data")
+        active.add(identity)
+        try:
+            if isinstance(value, dict):
+                if any(not isinstance(key, str) for key in value):
+                    raise TypeError("JSON object keys must be strings")
+                return {key: prepare(item) for key, item in value.items()}
+            if isinstance(value, (tuple, list)):
+                return [prepare(item) for item in value]
+            if isinstance(value, Enum):
+                return prepare(value.value)
+            if is_dataclass(value) and not isinstance(value, type):
+                return {
+                    field.name: prepare(getattr(value, field.name))
+                    for field in fields(value)
+                    if not field.name.startswith("_")
+                }
+            return prepare(convert(value))
+        finally:
+            active.remove(identity)
+
+    indent = 2 if option & _INDENT_2 else None
+    text = json.dumps(
+        prepare(obj),
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=bool(option & _SORT_KEYS),
+        indent=indent,
+        separators=(",", ": " if indent else ":"),
+    )
+    if option & _APPEND_NEWLINE:
+        text += "\n"
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise TypeError("JSON strings must be valid UTF-8") from exc
 
 
 def dumps_str(obj: Any, *, default: Callable[[Any], Any] | None = None, option: int = 0) -> str:
-    """Serialize object to JSON string using orjson.
-
-    Args:
-        obj: Object to serialize
-        default: Custom serializer function for unsupported types
-        option: orjson options
-
-    Returns:
-        JSON string
-
-    Example:
-        >>> data = {"name": "test", "value": 123}
-        >>> json_str = dumps_str(data)
-        >>> json_str
-        '{"name":"test","value":123}'
-
-    """
+    """Return the same JSON as dumps, decoded to text."""
     return dumps(obj, default=default, option=option).decode("utf-8")
 
 
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise json.JSONDecodeError("Expected a finite JSON number", token, 0)
+    return value
+
+
+def _check_unicode(value: Any) -> None:
+    # The standard decoder accepts escaped lone surrogates that cannot round-trip as UTF-8.
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, list):
+        for item in value:
+            _check_unicode(item)
+
+
+def _checked_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Validate before duplicate keys discard earlier values. Nested objects
+    # have already passed through this hook, so only arrays need recursion.
+    for key, item in pairs:
+        key.encode("utf-8")
+        _check_unicode(item)
+    return dict(pairs)
+
+
 def loads(data: bytes | str) -> Any:
-    """Deserialize JSON bytes/string to Python object using orjson (2-3x faster than json.loads).
-
-    Args:
-        data: JSON bytes or string
-
-    Returns:
-        Deserialized Python object
-
-    Example:
-        >>> json_bytes = b'{"name":"test","value":123}'
-        >>> obj = loads(json_bytes)
-        >>> obj
-        {'name': 'test', 'value': 123}
-
-    """
-    if HAS_ORJSON:
-        if isinstance(data, str):
-            data = data.encode("utf-8")
-        return orjson.loads(data)
-    # Fallback to standard json
-    if isinstance(data, bytes):
-        data = data.decode("utf-8")
-    return json.loads(data)
+    """Read UTF-8 JSON, rejecting invalid Unicode and non-finite numbers."""
+    try:
+        if isinstance(data, bytes):
+            data = data.decode("utf-8")
+        elif isinstance(data, str):
+            data.encode("utf-8")
+        else:
+            raise TypeError("Expected UTF-8 bytes or a string")
+        escaped = "\\u" in data
+        value = json.loads(
+            data,
+            parse_constant=_finite_float,
+            parse_float=_finite_float,
+            object_pairs_hook=_checked_object if escaped else None,
+        )
+        if escaped:
+            _check_unicode(value)
+        return value
+    except UnicodeError as exc:
+        raise json.JSONDecodeError("Invalid UTF-8 in JSON", "", 0) from exc
 
 
 def pretty_dumps(obj: Any, *, default: Callable[[Any], Any] | None = None) -> str:
-    """Serialize object to pretty-printed JSON string.
-
-    Args:
-        obj: Object to serialize
-        default: Custom serializer function
-
-    Returns:
-        Pretty-printed JSON string
-
-    Example:
-        >>> data = {"name": "test", "nested": {"value": 123}}
-        >>> print(pretty_dumps(data))
-        {
-          "name": "test",
-          "nested": {
-            "value": 123
-          }
-        }
-
-    """
-    if HAS_ORJSON:
-        return dumps(obj, default=default, option=orjson.OPT_INDENT_2).decode("utf-8")
-    serializer = default or _default_serializer
-    return json.dumps(obj, default=serializer, indent=2)
+    """Return JSON indented by two spaces."""
+    return dumps_str(obj, default=default, option=_INDENT_2)
 
 
-# Compatibility aliases for drop-in replacement
-dump = dumps  # Note: orjson doesn't support file objects, so this writes bytes
+dump = dumps
 load = loads
 
 
-# Performance benchmarking function
-def benchmark_serialization(obj: Any, iterations: int = 1000) -> dict:
-    """Benchmark serialization performance.
-
-    Args:
-        obj: Object to serialize
-        iterations: Number of iterations
-
-    Returns:
-        Dictionary with timing results
-
-    """
-    import time
-
-    # Benchmark orjson
-    if HAS_ORJSON:
-        start = time.perf_counter()
-        for _ in range(iterations):
-            dumps(obj)
-        orjson_time = time.perf_counter() - start
-    else:
-        orjson_time = None
-
-    # Benchmark standard json
-    import json as std_json
-
+def benchmark_serialization(obj: Any, iterations: int = 1000) -> dict[str, int | float]:
+    """Measure total seconds and mean milliseconds for the active serializer."""
     start = time.perf_counter()
     for _ in range(iterations):
-        std_json.dumps(obj, default=_default_serializer).encode("utf-8")
-    json_time = time.perf_counter() - start
-
-    result = {
-        "iterations": iterations,
-        "json_time": json_time,
-        "json_avg": json_time / iterations * 1000,  # ms
-    }
-
-    if orjson_time is not None:
-        result["orjson_time"] = orjson_time
-        result["orjson_avg"] = orjson_time / iterations * 1000  # ms
-        result["speedup"] = json_time / orjson_time
-
-    return result
+        dumps(obj)
+    elapsed = time.perf_counter() - start
+    return {"iterations": iterations, "json_time": elapsed, "json_avg": elapsed / iterations * 1000}
 
 
 if __name__ == "__main__":
-    # Example usage and benchmarking
-
-    # Example data
     data = {
         "name": "Agent Guru",
         "version": "1.0.0",
-        "timestamp": datetime.datetime.now(tz=UTC),
+        "timestamp": datetime.datetime.now(tz=datetime.UTC),
         "uuid": uuid.uuid4(),
         "nested": {"values": list(range(100)), "metadata": {"key": "value"}},
     }
-
-    # Serialize
-    json_bytes = dumps(data)
-
-    # Deserialize
-    restored = loads(json_bytes)
-
-    # Benchmark
-    results = benchmark_serialization(data, iterations=1000)
-    if "orjson_avg" in results:
-        pass
+    restored = loads(dumps(data))
+    results = benchmark_serialization(data)
