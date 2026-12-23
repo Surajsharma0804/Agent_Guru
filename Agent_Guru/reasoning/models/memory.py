@@ -25,7 +25,14 @@ from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 
 class MemoryType(str, Enum):
@@ -134,14 +141,11 @@ class Memory(BaseModel):
             raise ValueError(msg)
         return v.strip()
 
-    class Config:
-        """Pydantic configuration."""
+    model_config = ConfigDict(use_enum_values=True)
 
-        json_encoders = {
-            UUID: str,
-            datetime: lambda v: v.isoformat(),
-        }
-        use_enum_values = True
+    @field_serializer("timestamp", when_used="json-unless-none")
+    def _serialize_datetime(self, value: datetime):
+        return value.isoformat()
 
 
 class EpisodicMemory(Memory):

@@ -25,7 +25,14 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 
 class KnowledgeQueryType(str, Enum):
@@ -75,7 +82,9 @@ class TimeRange(BaseModel):
         description="Human-readable description of the time range",
     )
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    @field_serializer("start", "end", when_used="json-unless-none")
+    def _serialize_datetime(self, value: datetime):
+        return value.isoformat()
 
     @field_validator("description")
     @classmethod

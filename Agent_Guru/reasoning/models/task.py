@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
 
 class TaskType(str, Enum):
@@ -309,8 +309,8 @@ class Task(BaseModel):
         completed = len(self.get_completed_steps())
         return completed / len(self.steps)
 
-    class Config:
-        """Pydantic configuration."""
+    model_config = ConfigDict(use_enum_values=True)
 
-        json_encoders = {datetime: lambda v: v.isoformat() if v else None}
-        use_enum_values = True
+    @field_serializer("created_at", "started_at", "completed_at", when_used="json-unless-none")
+    def _serialize_datetime(self, value: datetime):
+        return value.isoformat()

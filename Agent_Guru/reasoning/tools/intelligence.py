@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Configure structured logger for production observability
 logger = logging.getLogger(__name__)
@@ -555,10 +555,8 @@ class ToolStats(BaseModel):
         score = 1.0 - (self.avg_latency / max_latency)
         return max(0.0, min(1.0, score))
 
-    class Config:
-        """Pydantic configuration."""
-
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra= {
             "example": {
                 "tool_id": "timer.set",
                 "success_rate": 0.95,
@@ -573,7 +571,8 @@ class ToolStats(BaseModel):
                 "degradation_reason": None,
                 "consecutive_failures": 0,
             },
-        }
+        },
+    )
 
 
 class UserToolPreference(BaseModel):

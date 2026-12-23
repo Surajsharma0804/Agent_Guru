@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ResponseModality(str, Enum):
@@ -92,10 +92,8 @@ class ExecutionResult(BaseModel):
         """Generate hash for execution result."""
         return hash((self.action_id, self.success))
 
-    class Config:
-        """Pydantic configuration."""
-
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra= {
             "example": {
                 "success": True,
                 "result_data": {"timer_id": "timer_123", "duration": 300},
@@ -105,7 +103,8 @@ class ExecutionResult(BaseModel):
                 "tool_id": "set_timer",
                 "metadata": {"user_id": "user_456"},
             },
-        }
+        },
+    )
 
 
 class Response(BaseModel):
@@ -213,10 +212,8 @@ class Response(BaseModel):
         """Generate hash for response."""
         return hash((self.text, self.modality))
 
-    class Config:
-        """Pydantic configuration."""
-
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra= {
             "example": {
                 "text": "Timer set for 5 minutes",
                 "modality": "both",
@@ -233,4 +230,5 @@ class Response(BaseModel):
                 "requires_user_action": False,
                 "action_options": [],
             },
-        }
+        },
+    )

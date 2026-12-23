@@ -8,6 +8,8 @@ Coverage target: 80%+
 """
 
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -578,6 +580,11 @@ class TestTask:
 
         # Should be able to serialize to JSON
         json_str = task.model_dump_json()
+        payload = json.loads(json_str)
+        if payload["created_at"] != task.created_at.isoformat():
+            pytest.fail("Task JSON must retain the explicit UTC offset")
+        if payload["started_at"] is not None or payload["completed_at"] is not None:
+            pytest.fail("An unstarted task must preserve null execution timestamps")
         assert isinstance(json_str, str)  # nosec B101
         assert "Test" in json_str  # nosec B101
 

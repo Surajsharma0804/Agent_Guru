@@ -17,7 +17,7 @@ Design Decisions:
 from datetime import UTC, datetime
 from enum import Enum
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class IssueType(str, Enum):
@@ -119,10 +119,8 @@ class VerificationIssue(BaseModel):
             raise ValueError(msg)
         return v.strip()
 
-    class Config:
-        """Pydantic configuration."""
-
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra= {
             "example": {
                 "issue_type": "tool_compatibility",
                 "severity": "critical",
@@ -130,7 +128,8 @@ class VerificationIssue(BaseModel):
                 "affected_step": 2,
                 "timestamp": "2026-02-22T10:30:00Z",
             },
-        }
+        },
+    )
 
 
 class VerificationResult(BaseModel):
@@ -267,10 +266,8 @@ class VerificationResult(BaseModel):
         """
         return [issue for issue in self.issues if issue.affected_step == step_index]
 
-    class Config:
-        """Pydantic configuration."""
-
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra= {
             "example": {
                 "is_valid": False,
                 "confidence": 0.85,
@@ -287,4 +284,5 @@ class VerificationResult(BaseModel):
                 "verification_time_ms": 150.5,
                 "timestamp": "2026-02-22T10:30:00Z",
             },
-        }
+        },
+    )

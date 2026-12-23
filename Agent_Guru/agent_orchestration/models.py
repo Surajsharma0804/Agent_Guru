@@ -20,7 +20,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, Field, field_serializer, field_validator
 
 
 class AgentStatus(str, Enum):
@@ -95,7 +95,9 @@ class PerformanceRecord(BaseModel):
     and specialization scoring.
     """
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    @field_serializer("timestamp", when_used="json-unless-none")
+    def _serialize_datetime(self, value: datetime):
+        return value.isoformat()
 
     task_id: str = Field(..., description="Unique task identifier")
     task_type: TaskType = Field(..., description="Type of task performed")
@@ -134,7 +136,9 @@ class Agent(BaseModel):
     - Serialization: O(n) where n = history size
     """
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    @field_serializer("created_at", "last_active", when_used="json-unless-none")
+    def _serialize_datetime(self, value: datetime):
+        return value.isoformat()
 
     id: str = Field(
         default_factory=lambda: str(uuid4()),
@@ -204,7 +208,9 @@ class Task(BaseModel):
     They can be decomposed into sub-tasks for parallel execution.
     """
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    @field_serializer("created_at", "completed_at", when_used="json-unless-none")
+    def _serialize_datetime(self, value: datetime):
+        return value.isoformat()
 
     id: str = Field(
         default_factory=lambda: str(uuid4()),
@@ -252,7 +258,9 @@ class EvolutionEvent(BaseModel):
     and system-wide learning.
     """
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    @field_serializer("timestamp", when_used="json-unless-none")
+    def _serialize_datetime(self, value: datetime):
+        return value.isoformat()
 
     id: str = Field(
         default_factory=lambda: str(uuid4()),
