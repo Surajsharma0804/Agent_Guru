@@ -123,8 +123,21 @@ class WakeWordEvent:
 #: True while a typed turn runs. Set per task, so a voice turn running at the
 #: same time is not silenced by it.
 _TEXT_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar("agent_guru_text_turn", default=False)
-#: The model that wrote this turn's answer when routing chose another than
-#: OLLAMA_MODEL; reset at the start of each turn, read by the turn record.
+# A stream reader runs in a child task. Its context shares the turn object
+# so the serving model reaches the trace even after a provider fallback.
+_MODEL_TURN: contextvars.ContextVar[PipelineResult | None] = contextvars.ContextVar("model_turn", default=None)
+
+
+def _record_model(request: Any, response: Any) -> None:
+    turn = _MODEL_TURN.get()
+    if turn is None:
+        return
+    model = getattr(response, "model", None)
+    turn.routed_model = model if isinstance(model, str) and model else request.model
+    if turn.routed_model != request.model:
+        turn.model_fallbacks.append({"requested": request.model, "served": turn.routed_model})
+
+
 _ROUTED_MODEL: contextvars.ContextVar[str] = contextvars.ContextVar("agent_guru_routed_model", default="")
 #: (source, turn number) of the turn this task is running, so the questions
 #: it asks are tied to the source that will be allowed to answer them.
@@ -185,6 +198,14 @@ _STATUS_REPLIES: dict[ActionStatus | None, str] = {
     ActionStatus.UNVERIFIED: "I tried, but I couldn't confirm that it worked.",
     None: "Sorry, I couldn't do that.",
 }
+
+
+def final_reply(result: Any) -> str:
+    """Use the finalized text, including confirmations and status-only replies."""
+    action = getattr(result, "action_result", None)
+    return (getattr(result, "reply", "") or (action if isinstance(action, str) else "")
+            or getattr(result, "llm_response", "") or
+            _STATUS_REPLIES.get(getattr(result, "action_status", None), _STATUS_REPLIES[None]))
 
 
 def _call_status(value: Any) -> ActionStatus:
@@ -401,6 +422,7 @@ class PipelineResult:
     # The model that wrote the answer when routing chose another than
     # OLLAMA_MODEL (llm/model_router/turn_routing.py); "" when it did not.
     routed_model: str = ""
+    model_fallbacks: list[dict[str, str]] = field(default_factory=list)
 
 
 _RATING_INTENT = "feedback:rating"
@@ -734,6 +756,7 @@ class IntegrationOrchestrator:
         # Chooses the model for each answer when AGENT_GURU_ROUTER = "auto";
         # built in startup(), None until then and when routing is off.
         self._turn_router: Any = None
+        self._model_warmup: asyncio.Task[None] | None = None
         # Learn lasting facts about the owner from conversation, after each
         # answer (owner's choice, 2026-10-07). On from main.py only, so tests
         # never write into the owner's memory. Tasks are kept referenced so
@@ -770,6 +793,8 @@ class IntegrationOrchestrator:
         # Wiring confirmed
         self.is_wired: bool = True
         self._sleeping: bool = False
+        self._starting = False
+        self.startup_failures: list[str] = []
         # CRIT-001 fix: asyncio.Lock() must NOT be created before the event loop.
         # Deferred to first async use (sleep/wake) so the lock always binds to
         # the running loop, preventing RuntimeError on Python 3.10+.
@@ -843,6 +868,17 @@ class IntegrationOrchestrator:
     # Concurrent startup
     # ------------------------------------------------------------------
 
+    def start_model_warmup(self, host: str) -> None:
+        from Agent_Guru.llm.model_catalog import warm_local_model
+
+        if self._model_warmup is None and self._turn_router is None:
+            self._model_warmup = asyncio.create_task(warm_local_model(host, _configured_ollama_model()))
+
+    async def stop_model_warmup(self) -> None:
+        if self._model_warmup is not None:
+            self._model_warmup.cancel()
+            await asyncio.gather(self._model_warmup, return_exceptions=True)
+
     async def startup(self) -> None:
         """Initialise all subsystems concurrently via asyncio.gather().
 
@@ -851,6 +887,8 @@ class IntegrationOrchestrator:
 
         Total startup time ≤ max(individual init times) + scheduling overhead.
         """
+        self._starting = True
+        self.startup_failures.clear()
         # Loaded off the startup path: the first turn's GPU reading then
         # costs about 2 ms instead of 1.9 s (platform/hardware/nvml.py).
         from Agent_Guru.platform.hardware import nvml
@@ -919,10 +957,11 @@ class IntegrationOrchestrator:
         # Concurrent initialisation - NOT sequential awaits
         results = await asyncio.gather(*coros, return_exceptions=True)
 
-        # P2-47: Log any subsystem startup failures instead of silently swallowing
-        for _, result in zip(coros, results, strict=False):
-            if isinstance(result, Exception):
-                logger.error("Subsystem startup exception: %s", result)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            if result:
+                self.startup_failures.append(result)
 
         # Cache STT and TTS callables once so stage methods never repeat reflection
         await self._cache_stt_fn()
@@ -938,10 +977,15 @@ class IntegrationOrchestrator:
             try:
                 await self._reminders().restore()
             except Exception:
+                self.startup_failures.append("reminders")
                 logger.exception("Kept reminders could not be restored")
 
         self._sleeping = False
-        logger.info("IntegrationOrchestrator.startup() - all subsystems ready")
+        self._starting = False
+        if self.startup_failures:
+            logger.warning("Startup degraded. Failed to initialize %s", ", ".join(self.startup_failures))
+        else:
+            logger.info("Subsystem initialization completed")
 
     def _seed_default_policy(self) -> None:
         """Seed a default allow-all policy for the guru_pipeline principal.
@@ -987,7 +1031,7 @@ class IntegrationOrchestrator:
         except Exception:
             logger.exception("Policy seed failed - policy check will default to allow")
 
-    async def _init_subsystem(self, name: str, subsystem: Any, device_cfg: Any = None) -> None:
+    async def _init_subsystem(self, name: str, subsystem: Any, device_cfg: Any = None) -> str | None:
         """Initialise a single subsystem, passing device_cfg if it takes one.
 
         This used to call initialize(device_cfg=...) and, on any TypeError,
@@ -1004,7 +1048,7 @@ class IntegrationOrchestrator:
         try:
             init = getattr(subsystem, "initialize", None)
             if init is None:
-                return
+                return None
             kwargs: dict[str, Any] = {}
             if device_cfg is not None:
                 if _accepts_device_cfg(init):
@@ -1021,13 +1065,17 @@ class IntegrationOrchestrator:
                         name,
                     )
             if inspect.iscoroutinefunction(init):
-                await init(**kwargs)
+                initialized = await init(**kwargs)
             else:
                 # Synchronous initialize - run in a thread to avoid blocking
-                await asyncio.to_thread(init, **kwargs)
+                initialized = await asyncio.to_thread(init, **kwargs)
+            if initialized is False:
+                return name
             logger.debug("Subsystem '%s' initialised", name)
+            return None
         except Exception as exc:
             logger.exception("Subsystem '%s' init failed: %s - continuing", name, exc)
+            return name
 
     # ------------------------------------------------------------------
     # Startup caches
@@ -1136,6 +1184,9 @@ class IntegrationOrchestrator:
 
         """
         source = wake_event.source or ("typed" if wake_event.text is not None else "voice")
+        if self._starting:
+            reply = "I'm still starting up. Please try again shortly."
+            return PipelineResult(source=source, reply=reply, llm_response=reply, error="starting")
         if self._turn_gate is None:
             self._turn_gate = asyncio.Lock()
         if self._turn_gate.locked():
@@ -1203,14 +1254,19 @@ class IntegrationOrchestrator:
 
         if nvml.ready():
             result.gpu_before = nvml.read()
-        _ROUTED_MODEL.set("")
+        route_token = _ROUTED_MODEL.set("")
+        model_token = _MODEL_TURN.set(result)
         try:
             turn = await self._run_turn(wake_event, result, _wake_timestamp, _get_um)
+            if turn.transcript and not turn.reply:
+                turn.reply = final_reply(turn)
             if turn is not result:
                 turn.gpu_before = result.gpu_before
             await self._record_trace(turn, started_at, _time.perf_counter() - _wake_timestamp)
             return turn
         finally:
+            _MODEL_TURN.reset(model_token)
+            _ROUTED_MODEL.reset(route_token)
             _TEXT_TURN.reset(token)
             if result.filler_gate is not None:
                 result.filler_gate.set()
@@ -1454,7 +1510,12 @@ class IntegrationOrchestrator:
             # while it is written.
             needs_llm = self._intent_needs_llm(result.intent, result.transcript or "")
             llm_done, streamed_tts = False, None
-            if needs_llm and not result.action_result and self._mcp_servers:
+            if needs_llm and not result.action_result and self._model_warmup and not self._model_warmup.done():
+                result.llm_response = "My local model is loading. Please ask again shortly."
+                result.error = "llm_loading"
+                result.action_status = ActionStatus.FAILED
+                llm_done = True
+            if needs_llm and not result.action_result and not llm_done and self._mcp_servers:
                 # Tools are offered only when the owner configured some; the
                 # answer is then written by the tool loop, spoken as it goes.
                 with _timed(result, "answer_tools"):
@@ -1463,7 +1524,7 @@ class IntegrationOrchestrator:
                 # Written and spoken together: this stage includes the speech.
                 with _timed(result, "answer_spoken"):
                     llm_done, streamed_tts = await self._speak_llm_reply(result)
-            if needs_llm and not llm_done:
+            if needs_llm and not result.action_result and not llm_done:
                 with _timed(result, "answer"):
                     try:
                         # asyncio.timeout for the same reason as the STT stage:
@@ -1529,7 +1590,7 @@ class IntegrationOrchestrator:
             # removed). Uses the real detected emotion for this turn instead of
             # the "neutral" placeholder this used to hardcode regardless of what
             # _detect_emotion() actually found.
-            if result.transcript and tts_text:
+            if result.transcript and tts_text and result.error != "llm_loading":
                 self._chat_history.append({
                     "role": "user",
                     "content": result.transcript,
@@ -1715,7 +1776,7 @@ class IntegrationOrchestrator:
             # An answer may or may not have been right; an unverified,
             # refused or cancelled action is not a success either.
             outcome = None
-        said = result.reply or result.llm_response or (result.action_result if isinstance(result.action_result, str) else "")
+        said = final_reply(result) if result.transcript else result.reply or result.llm_response
         answered = any(name.startswith("answer") for name, _, _ in result.stage_timings)
         details_by_stage = {
             "stt": {"chars": len(result.transcript or ""), "language": result.detected_language},
@@ -1736,7 +1797,7 @@ class IntegrationOrchestrator:
             intent=result.intent,
             action_status=status.value if status else None,
             outcome=outcome,
-            model=(result.routed_model or _configured_ollama_model()) if answered else "",
+            model=(result.routed_model or _configured_ollama_model()) if answered or result.routed_model else "",
             stages=sorted(
                 [
                     StageTiming(name=name, started_at=wall, seconds=seconds, detail=details_by_stage.get(name, {}))
@@ -1745,6 +1806,7 @@ class IntegrationOrchestrator:
                 key=lambda stage: stage.started_at,
             ),
             details={
+                **({"model_fallbacks": result.model_fallbacks} if result.model_fallbacks else {}),
                 "policy_allowed": result.policy_allowed,
                 "pipeline_mode": result.pipeline_mode,
                 "stages_completed": result.stages_completed,
@@ -1972,12 +2034,7 @@ class IntegrationOrchestrator:
     @staticmethod
     def _finalize_tts_text(result: PipelineResult) -> str:
         """Determine TTS text and handle clipboard write-back."""
-        tts_text = result.action_result or result.llm_response or ""
-        if not tts_text and result.transcript:
-            # What the action actually did. This was "Done." whatever had
-            # happened: a refused action, one that raised, a command nothing
-            # handled. "Done." is now said only for a success with no reply.
-            tts_text = _STATUS_REPLIES[result.action_status]
+        tts_text = final_reply(result) if result.transcript else result.action_result or result.llm_response or ""
 
         if result.llm_response and result.transcript:
             from Agent_Guru.platform.features.dictation import (
@@ -2180,17 +2237,11 @@ class IntegrationOrchestrator:
                 logger.exception("Operation failed")
 
         params = self._stt_params or []
-        try:
-            if "personality" in params and stt_personality is not None:
-                _pt = stt_personality
-                return await loop.run_in_executor(None, lambda: fn(audio_np, _pt))
-            if "sample_rate" in params:
-                return await loop.run_in_executor(
-                    None, lambda: fn(audio_np, sample_rate=16000),
-                )
-            return await asyncio.to_thread(fn, audio_np, 16000)
-        except Exception:
-            return await asyncio.to_thread(fn, audio_np, 16000)
+        if "personality" in params and stt_personality is not None:
+            return await loop.run_in_executor(None, fn, audio_np, stt_personality)
+        if "sample_rate" in params:
+            return await asyncio.to_thread(fn, audio_np, sample_rate=16000)
+        return await asyncio.to_thread(fn, audio_np, 16000)
 
     @staticmethod
     def _names_a_wake_word(transcript: str) -> bool:
@@ -2358,6 +2409,7 @@ class IntegrationOrchestrator:
                 return ""
             request, rewrites_clipboard = built
             response = await complete_fn(request)
+            _record_model(request, response)
             llm_response = response.content or ""
             if not rewrites_clipboard and getattr(response, "finish_reason", None) == "length":
                 llm_response = self._drop_unfinished_sentence(llm_response)
@@ -2528,6 +2580,8 @@ class IntegrationOrchestrator:
             asked = time.perf_counter()
             arrivals: list[float] = []
             async for chunk in stream_fn(request):
+                if not parts and (chunk.content or chunk.finish_reason):
+                    _record_model(request, chunk)
                 if chunk.finish_reason:
                     finish["reason"] = chunk.finish_reason
                 if chunk.content:
@@ -2560,7 +2614,7 @@ class IntegrationOrchestrator:
                 exc_info=True,
             )
             return False, None
-        if spoken.spoken == 0:
+        if spoken.spoken == 0 and getattr(spoken, "first_audio_s", None) is None:
             if parts or spoken.error is None:
                 # Text came but none of it could be spoken, or none came at
                 # all: the usual path answers (and retries) instead.
@@ -3825,15 +3879,14 @@ class IntegrationOrchestrator:
                     import numpy as np
 
                     from Agent_Guru.speech.audio.portaudio_lock import play_notification
+                    from Agent_Guru.speech.tts.streaming import validate_audio
 
                     if not text.strip():
                         return Delivery.PERMANENT_FAILURE
                     try:
                         audio, sr = tts_eng.synthesize_to_array(text)
                         samples = np.asarray(audio, dtype=np.float32)
-                        if (samples.ndim != 1 or not samples.size or not np.isfinite(samples).all()
-                                or not np.any(samples) or not np.isfinite(sr) or sr <= 0):
-                            return Delivery.RETRYABLE_FAILURE
+                        validate_audio(samples, sr)
                         padded = np.concatenate([samples, np.zeros(int(sr * 0.30), dtype=np.float32)])
                     except Exception:
                         return Delivery.RETRYABLE_FAILURE
@@ -4849,6 +4902,8 @@ class IntegrationOrchestrator:
         arguments: dict[str, Any] = {"tool": "guru__weather", "place": watch.place, "every_minutes": watch.every_minutes}
         if watch.condition != "none":  # no condition is the weather tool's own default: report each time
             arguments["condition"] = watch.condition
+        if watch.changes_only:
+            arguments["notify_when"] = "changed"
         if watch.degrees is not None:
             arguments["degrees"] = watch.degrees
         loop.preset = ToolCall(name="tasks__schedule_check", arguments=arguments)
@@ -4972,6 +5027,7 @@ class IntegrationOrchestrator:
             tts_fn = self._streamable_tts_fn()
             if tts_fn is None or getattr(llm, "stream", None) is None:
                 response = await asyncio.wait_for(llm.complete(ask), timeout=LLM_TIMEOUT_S)
+                _record_model(ask, response)
                 text = response.content or ""
                 if getattr(response, "finish_reason", None) == "length":
                     text = self._drop_unfinished_sentence(text)
@@ -4983,6 +5039,8 @@ class IntegrationOrchestrator:
 
             async def chunks() -> Any:
                 async for chunk in llm.stream(ask):
+                    if not parts and not calls and (chunk.content or chunk.tool_calls or chunk.finish_reason):
+                        _record_model(ask, chunk)
                     if getattr(chunk, "finish_reason", None):
                         finish["reason"] = chunk.finish_reason
                     if chunk.tool_calls:
@@ -4994,7 +5052,7 @@ class IntegrationOrchestrator:
             async def checked() -> Any:
                 nonlocal withheld
                 async for sentence in stream_sentences(chunks()):
-                    if withheld or loop.claims_unbacked(sentence):
+                    if withheld or loop.withhold_answer(sentence) or loop.claims_unbacked(sentence):
                         withheld = True
                         continue
                     # Source ids and URLs are for the screen, not for speech.
@@ -5007,7 +5065,7 @@ class IntegrationOrchestrator:
 
             played = await self._speak_streaming(tts_fn, checked(), result.personality, capped=capped,
                                                  text_timeout_s=LLM_TIMEOUT_S)
-            if getattr(played, "spoken", 0):
+            if getattr(played, "spoken", 0) or getattr(played, "first_audio_s", None) is not None:
                 spoken.append(played)
             text = "".join(parts)
             return ModelStep(text=self._drop_unfinished_sentence(text) if capped() else text, tool_calls=calls,
@@ -5057,7 +5115,7 @@ class IntegrationOrchestrator:
                 self._chat_history.append({"role": "assistant", "content": result.llm_response or ""})
                 return True
         result.stages_completed = 8
-        reply = result.action_result or result.llm_response or ""
+        reply = result.reply = final_reply(result)
         self._chat_history.append({"role": "user", "content": result.transcript or "", "emotion": "neutral"})
         self._chat_history.append({"role": "assistant", "content": reply})
         with _timed(result, "tts"):
@@ -5244,8 +5302,15 @@ class IntegrationOrchestrator:
                         return audio_array
                 except Exception:
                     logger.exception("TTS fn (%s) failed", fn_type)
-            # --- Play audio through speakers ---
-            if audio_array is not None and len(audio_array) > 0:
+            from Agent_Guru.speech.tts.streaming import StreamResult, validate_audio
+
+            if audio_array is None:
+                return StreamResult(sentences=1, error="Speech synthesis unavailable")
+            try:
+                validate_audio(audio_array, sample_rate)
+            except ValueError as exc:
+                return StreamResult(sentences=1, error=str(exc))
+            if audio_array is not None:
                 try:
                     import sounddevice  # noqa: F401 - its ImportError selects the pyttsx3 fallback below
 
@@ -5321,10 +5386,13 @@ class IntegrationOrchestrator:
                             "install sounddevice: pip install sounddevice",
                             tts_exc,
                         )
+                        return StreamResult(sentences=1, error="Speech playback failed")
             return audio_array
         except Exception:
+            from Agent_Guru.speech.tts.streaming import StreamResult
+
             logger.exception("TTS stage error")
-            return text
+            return StreamResult(sentences=1, error="Speech synthesis or playback failed")
 
     # ------------------------------------------------------------------
     # Helpers

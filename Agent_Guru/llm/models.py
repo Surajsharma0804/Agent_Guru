@@ -92,6 +92,7 @@ class StreamChunk:
     timings: dict[str, float] | None = None
     #: Tools the model asked to run, on the chunk that carried them.
     tool_calls: list[ToolCall] | None = None
+    model: str = ""
 
 
 @dataclass

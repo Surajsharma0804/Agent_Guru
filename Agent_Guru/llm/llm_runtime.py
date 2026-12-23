@@ -175,6 +175,7 @@ class LLMRuntime:
                 raise
             logger.warning("%s failed (%s); answering with %s", request.model, type(exc).__name__, other.model)
             async for chunk in self._stream(other):
+                chunk.model = other.model
                 yield chunk
 
     async def _complete(self, request: CompletionRequest) -> CompletionResponse:

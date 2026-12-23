@@ -456,6 +456,26 @@ class ToolLoop:
             for name, tool in self._tools.items()
         ]
 
+    def withhold_answer(self, text: str) -> bool:
+        """A model cannot certify an unsuccessful or unconfirmed change."""
+        if self.outcome.notes:
+            return True
+        if self.outcome.status in (None, ActionStatus.SUCCESS):
+            return False
+        # A failed lookup may have been repaired by a later lookup in
+        # the same chain. A successful unrelated call resolves nothing.
+        if all(c.category == "bad_arguments" for c in self.outcome.calls) and asks_owner(text):
+            return False
+        recovered = set()
+        for call in reversed(self.outcome.calls):
+            name = f"{call.server}__{call.tool}"
+            if call.status is ActionStatus.SUCCESS:
+                recovered.add(name)
+            elif (call.status is not ActionStatus.FAILED or name not in recovered
+                  or (call.category != "bad_arguments" and name not in self._chains)):
+                return not re.fullmatch(r"(?:really,? )?I (?:can't|cannot|couldn't)[.!]?", text.strip(), re.IGNORECASE)
+        return False
+
     def claims_unbacked(self, text: str) -> bool:
         """True if *text* says something was done while no call that changes things has run this turn."""
         changed = any(
@@ -520,7 +540,7 @@ class ToolLoop:
                 "asked": [c.name for c in step.tool_calls],
                 "calls_so_far": len(outcome.calls),
             })
-            if not step.tool_calls and self.claims_unbacked(step.text):
+            if not step.tool_calls and not self.withhold_answer(step.text) and self.claims_unbacked(step.text):
                 if not last and not outcome.corrected:
                     # Once: the model is told nothing was done and asked
                     # again, with the same tools.
@@ -939,6 +959,20 @@ class ToolLoop:
 
     def _finish(self) -> ToolLoopOutcome:
         outcome = self.outcome
+        if outcome.model_answer and self.withhold_answer(outcome.answer):
+            outcome.model_answer = False
+            if outcome.notes:
+                outcome.answer = ""
+            else:
+                reports = []
+                for call in outcome.calls:
+                    if call.category == "not_offered":
+                        reports.append("That tool isn't available.")
+                    elif call.status is ActionStatus.SUCCESS:
+                        reports.append(f"{call.tool} succeeded.")
+                    else:
+                        reports.append(_CHANGE_NOTES[call.status].format(tool=call.tool))
+                outcome.answer = " ".join(reports)
         self._stage("tool_loop", time.time(), {
             "stop": outcome.stop_reason,
             "steps": outcome.steps,

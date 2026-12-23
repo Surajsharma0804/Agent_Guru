@@ -740,3 +740,56 @@ async def test_a_spoken_weather_answer_is_said_without_its_sources_or_urls(open_
     assert "http" not in spoken and "Sources" not in spoken and "[S1]" not in spoken, spoken  # nosec B101
     assert "open-meteo.com" not in spoken.lower(), spoken  # nosec B101
     assert result.sources and result.sources[0]["url"].startswith("https://api.open-meteo.com")  # nosec B101
+
+
+async def test_weather_changes_only_survives_confirmation_and_restart(tmp_path):
+    orch, _ = await _watch_assistant(tmp_path, Model(("unused", [])))
+    try:
+        asked = await orch.run_text_turn("Check the weather in Delhi every hour and tell me only if it changes")
+        assert "only if it changes" in asked.reply
+        done = await orch.run_text_turn("yes")
+        assert "only if it changes" in done.reply
+        assert orch._reminders().list_reminders()[0].notify_when == "changed"
+    finally:
+        await orch.shutdown_scheduler()
+        await orch.close_tools()
+    again, _ = await _watch_assistant(tmp_path, Model(("unused", [])))
+    try:
+        await again._reminders().restore()
+        assert again._reminders().list_reminders()[0].notify_when == "changed"
+    finally:
+        await again.shutdown_scheduler()
+        await again.close_tools()
+
+
+async def test_weather_watch_ignores_only_the_observation_clock(tmp_path, open_meteo, monkeypatch):
+    from dataclasses import replace
+
+    from Agent_Guru.platform.features import weather
+    from Agent_Guru.platform.features.reminders import Delivery
+
+    report = await weather.get_weather("Delhi")
+    readings = iter([
+        report,
+        replace(report, observed_at="2026-05-01 10:00"),
+        replace(report, observed_at="2026-05-01 11:00", temperature=27),
+    ])
+
+    async def observed(place):
+        return next(readings)
+
+    monkeypatch.setattr(weather, "get_weather", observed)
+    orch, _ = await _watch_assistant(tmp_path, Model(("unused", [])))
+    said = []
+    manager = orch._reminders()
+    manager.set_speak_callback(lambda text: said.append(text) or Delivery.DELIVERED)
+    try:
+        task = await manager.add_check("watch", server="guru", tool="weather", arguments={"place": "Delhi"},
+                                       every_s=3600, first_in_s=600, notify_when="changed")
+        for count in (1, 1, 2):
+            assert await manager._run(task) == "success"
+            task, = manager.list_reminders()
+            assert len(said) == count
+    finally:
+        await orch.shutdown_scheduler()
+        await orch.close_tools()

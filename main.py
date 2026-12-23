@@ -400,6 +400,7 @@ async def _stop_scheduled_tools(orch: Any) -> None:
 
 
 async def run() -> None:
+    os.environ.setdefault("AGENT_GURU_NO_DOWNLOAD", "1")
     from Agent_Guru.integration import IntegrationOrchestrator, WakeWordEvent
     from Agent_Guru.speech.wake_word_manager import WakeWordManager, WakeWordManagerConfig
     from Agent_Guru.speech.audio.wake_word import WakeWordConfig
@@ -625,7 +626,8 @@ async def run() -> None:
     # --- Concurrent startup of all subsystems ---
     logger.info("Starting all subsystems concurrently...")
     await orch.startup()
-    logger.info("All subsystems ready.")
+    if os.environ.get("OLLAMA_MODEL", "").strip():
+        orch.start_model_warmup(_ollama_host)
 
     # --- Pre-warm Whisper tiny for wake word personality detection ---
     # This ensures Maya is detected correctly on the FIRST call.
@@ -641,14 +643,11 @@ async def run() -> None:
         import numpy as np
         from faster_whisper import WhisperModel
 
-        from Agent_Guru.speech.stt.whisper_stt import cuda_trial, prepare_cuda_runtime
+        from Agent_Guru.speech.stt.whisper_stt import cuda_trial, load_whisper_model, prepare_cuda_runtime
 
         def _load_whisper_tiny(device: str, compute_type: str) -> WhisperModel:
             """Load Whisper tiny, preferring local cache to avoid HuggingFace calls."""
-            try:
-                return WhisperModel("tiny", device=device, compute_type=compute_type, local_files_only=True)
-            except Exception:
-                return WhisperModel("tiny", device=device, compute_type=compute_type)
+            return load_whisper_model(WhisperModel, "tiny", device, compute_type)
 
         # Try GPU (int8) first - 10x faster than CPU, safe on Windows with CTranslate2
         # Fall back to CPU float32 if CUDA is unavailable or has DLL issues
@@ -907,6 +906,7 @@ async def run() -> None:
 
     # --- Shutdown ---
     logger.info("Shutting down Agent Guru...")
+    await orch.stop_model_warmup()
     await wake_manager.stop_listening()
 
     api_stop.set()

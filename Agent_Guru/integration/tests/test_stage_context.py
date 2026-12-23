@@ -71,3 +71,21 @@ async def test_the_stt_confidence_reaches_the_quiet_rule(orch):
     audio = np.full(16000, 0.05, dtype=np.float32).tobytes()
     await orch.run_pipeline(WakeWordEvent(wake_word="Hey Guru", audio=audio, quiet_if_unsure=True))
     assert seen == [-0.2]  # nosec B101
+
+
+async def test_failed_transcription_is_not_dispatched_twice(orch):
+    calls = []
+
+    def transcribe(audio, sample_rate=16000):
+        calls.append(sample_rate)
+        if len(calls) == 1:
+            raise RuntimeError("temporary failure")
+        return TranscriptionResult(text="next turn", language="en", confidence=-0.2)
+
+    orch.speech_engine.transcribe = transcribe
+    await orch._cache_stt_fn()
+    audio = np.full(16000, 0.05, dtype=np.float32).tobytes()
+    assert await orch._stage_stt(audio) == ("", "")
+    assert calls == [16000]
+    assert (await orch._stage_stt(audio))[0] == "next turn"
+    assert calls == [16000, 16000]

@@ -198,9 +198,44 @@ def test_the_local_api_says_its_turns_come_from_the_api(monkeypatch):
 
         async def run_text_turn(self, text, source="typed"):
             seen.append(source)
-            return SimpleNamespace(llm_response="ok", action_result=None, action_status=None,
+            return SimpleNamespace(reply="accepted", llm_response="different", action_result=None, action_status=None,
                                    awaiting_reply=False, sources=[], error=None)
 
     monkeypatch.setattr(local_api, "owner_key", lambda **k: key)
-    TestClient(local_api.create_app(Recording())).post("/v1/turn", json={"text": "hi"}, headers={"X-API-Key": key})
+    response = TestClient(local_api.create_app(Recording())).post("/v1/turn", json={"text": "hi"}, headers={"X-API-Key": key})
     assert seen == ["api"]
+    assert response.json()["reply"] == "accepted"
+
+
+async def test_startup_gates_turns_and_reports_degraded_components(assistant, monkeypatch, caplog):
+    from Agent_Guru.platform.hardware import nvml
+    from Agent_Guru.speech import filler_response
+
+    orch = assistant.orch
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def initialize():
+        entered.set()
+        await release.wait()
+        reason = "offline"
+        raise RuntimeError(reason)
+
+    monkeypatch.setattr(nvml, "warm", lambda: None)
+    monkeypatch.setattr(filler_response, "get_filler_cache", lambda: None)
+    orch.gpu_pool = SimpleNamespace(allocate=lambda name: SimpleNamespace(device="cpu"))
+    orch.vision_engine = SimpleNamespace(initialize=initialize)
+    orch.deployment = SimpleNamespace(initialize=lambda: False)
+    with caplog.at_level("INFO"):
+        startup = asyncio.create_task(orch.startup())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            early = await orch.run_text_turn("open a browser", source="api")
+            assert early.error == "starting"
+            assert "starting" in early.reply.lower()
+            assert not early.awaiting_reply
+        finally:
+            release.set()
+            await startup
+    assert "all subsystems ready" not in caplog.text.lower()
+    assert set(orch.startup_failures) == {"vision_engine", "deployment"}
+    assert (await orch.run_text_turn("hello")).error != "starting"

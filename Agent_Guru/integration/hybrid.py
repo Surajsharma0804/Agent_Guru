@@ -102,7 +102,7 @@ async def answer(question: str, text: str, *, local: Model, planner: Model | Non
                  planner_name: str = "local", concurrency: int = 1) -> LongAnswer:
     """Plan with *planner* (the local model when None), read every passage with *local*, then answer."""
     plan = planner or local
-    pieces = passages(text)[:MAX_PASSAGES]
+    pieces = passages(text)
     questions = _questions(await plan(_PLAN.format(n=MAX_QUESTIONS, question=question)), question)
     numbered = "\n".join(f"{i}. {q}" for i, q in enumerate(questions, 1))
     gate = asyncio.Semaphore(max(1, concurrency))
@@ -114,11 +114,17 @@ async def answer(question: str, text: str, *, local: Model, planner: Model | Non
                 if line.strip() and not re.search(r":\s*NONE\b", line, re.IGNORECASE) and line.strip().upper() != "NONE"]
         return i, " ".join(kept)
 
-    found = [f for f in await asyncio.gather(*(read(i, p) for i, p in enumerate(pieces, 1))) if f[1]]
+    found: list[tuple[int, str]] = []
+    for start in range(0, len(pieces), MAX_PASSAGES):
+        batch = pieces[start:start + MAX_PASSAGES]
+        results = await asyncio.gather(*(read(i, p) for i, p in enumerate(batch, start + 1)))
+        found.extend(f for f in results if f[1])
     if not found:
         return LongAnswer("The document does not say.", questions, [], len(pieces), planner_name)
-    findings = "\n".join(f"[P{i}] {text_[:600]}" for i, text_ in found)
+    findings = "\n".join(f"[P{i}] {text_[:600]}" for i, text_ in found[:MAX_PASSAGES])
     reply = await plan(_ANSWER.format(findings=findings, question=question))
+    if len(found) > MAX_PASSAGES or any(len(entry) > 600 for _, entry in found):
+        reply = "Partial answer. Some findings did not fit in the summary. " + reply
     return LongAnswer(reply.strip(), questions, found, len(pieces), planner_name)
 
 

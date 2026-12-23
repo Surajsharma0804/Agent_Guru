@@ -142,3 +142,18 @@ async def test_the_local_reader_uses_the_configured_default_model(ollama_bodies,
     monkeypatch.delenv("OLLAMA_MODEL", raising=False)
     await hybrid.ollama_model("Does clause 30 mention notice?")
     assert ollama_bodies[0]["model"] == DEFAULT_OLLAMA_MODEL  # nosec B101  was "gemma4"
+
+
+@pytest.mark.parametrize("count", [40, 41, 83])
+async def test_final_passage_included_in_answer(count):
+    text = ("x" * 2900 + "\n\n") * (count - 1) + "ninety days " + "z" * 2800
+    result = await answer("How much notice?", text, local=Recorder(_local), planner=Recorder(_planner))
+    assert "Ninety days" in result.answer
+    assert result.findings == [(count, "1: ninety days written notice")]
+
+
+async def test_summary_discloses_findings_that_do_not_fit():
+    text = ("ninety days " + "x" * 2900 + "\n\n") * 41
+    result = await answer("How much notice?", text, local=Recorder(_local), planner=Recorder(_planner))
+    assert result.passages == 41
+    assert "Partial answer" in result.answer

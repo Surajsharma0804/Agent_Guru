@@ -131,6 +131,16 @@ class StreamResult:
         return self.error is None and self.spoken == self.sentences
 
 
+def validate_audio(audio: Any, rate: int) -> None:
+    import numpy as np
+
+    samples = np.asarray(audio, dtype=np.float32)
+    if (samples.ndim != 1 or not samples.size or not np.isfinite(samples).all()
+            or not np.any(samples) or not np.isfinite(rate) or rate <= 0):
+        msg = "synthesis returned silent or invalid audio"
+        raise ValueError(msg)
+
+
 async def speak_streaming(
     text: str | AsyncIterable[str],
     synthesize: Callable[[str], tuple[Any, int]],
@@ -209,9 +219,7 @@ async def speak_streaming(
         for attempt in (1, 2):
             try:
                 audio, rate = await asyncio.wait_for(task, timeout=synth_timeout_s)
-                if audio is None or len(audio) == 0:
-                    msg = "synthesis returned no audio"
-                    raise ValueError(msg)
+                validate_audio(audio, rate)
                 return audio, rate
             except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -234,6 +242,7 @@ async def speak_streaming(
             return None
         return launch(i)
 
+    lookahead: asyncio.Task[asyncio.Task[tuple[Any, int]] | None] | None = None
     started = time.perf_counter()
     try:
         pending = await next_task(0)
@@ -242,7 +251,6 @@ async def speak_streaming(
                 raise RuntimeError(f"reply failed before its first sentence: {source_error}") from source_error
             result.sentences = len(sentences)
             return result
-        lookahead: asyncio.Task[asyncio.Task[tuple[Any, int]] | None] | None = None
         i = 0
         while pending is not None:
             t0 = time.perf_counter()
@@ -267,7 +275,12 @@ async def speak_streaming(
             samples = np.concatenate([np.asarray(audio, dtype=np.float32), pad])
             if result.first_audio_s is None:
                 result.first_audio_s = time.perf_counter() - started
-            await asyncio.to_thread(play, samples, rate)
+            try:
+                await asyncio.to_thread(play, samples, rate)
+            except Exception as exc:
+                result.error = f"playback interrupted at sentence {i + 1} ({type(exc).__name__})"
+                logger.error("TTS: %s", result.error)
+                break
             result.spoken += 1
             result.audio_seconds += len(audio) / rate
             result.timings.append((waited, len(audio) / rate))
@@ -279,5 +292,13 @@ async def speak_streaming(
         result.sentences = len(sentences)
         return result
     finally:
-        if reader is not None and not reader.done():
+        if lookahead is not None:
+            lookahead.cancel()
+            following: asyncio.Task[tuple[Any, int]] | BaseException | None
+            following, = await asyncio.gather(lookahead, return_exceptions=True)
+            if isinstance(following, asyncio.Future):
+                following.cancel()
+                await asyncio.gather(following, return_exceptions=True)
+        if reader is not None:
             reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)

@@ -214,3 +214,66 @@ async def test_an_unverified_speaker_cannot_rate(store):
     result, _ = await _turn(orch, "that was wrong")
     assert result.intent != "feedback:rating"  # nosec B101
     assert all(t.rating is None for t in store.recent())  # nosec B101
+
+
+async def test_trace_credits_the_fallback_model(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from Agent_Guru.llm.llm_runtime import LLMRuntime
+
+    orch = _orchestrator(None, trace_store=store)
+    runtime = object.__new__(LLMRuntime)
+    monkeypatch.setenv("AGENT_GURU_FALLBACK_MODEL", "fixture-secondary")
+    monkeypatch.setattr(runtime, "_get_provider", lambda name: object())
+    requested = []
+
+    async def complete(request):
+        requested.append(request.model)
+        if len(requested) == 1:
+            reason = "offline"
+            raise RuntimeError(reason)
+        return SimpleNamespace(content="Blue.", model=request.model)
+
+    monkeypatch.setattr(runtime, "_complete", complete)
+    orch.llm_runtime = runtime
+    result = await orch.run_text_turn("What color is the sky?")
+    assert result.reply == "Blue."
+    [turn] = store.recent()
+    assert turn.model == requested[-1] == "fixture-secondary"
+    assert turn.details["model_fallbacks"] == [{"requested": requested[0], "served": requested[1]}]
+
+
+async def test_stream_fallback_credits_the_model_that_supplied_the_voice_reply(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from Agent_Guru.llm.llm_runtime import LLMRuntime
+    from Agent_Guru.llm.models import StreamChunk
+
+    orch = _orchestrator(None, trace_store=store)
+    runtime = object.__new__(LLMRuntime)
+    monkeypatch.setenv("AGENT_GURU_FALLBACK_MODEL", "fixture-secondary")
+    monkeypatch.setattr(runtime, "_get_provider", lambda name: object())
+    requested = []
+
+    async def stream(request):
+        requested.append(request.model)
+        if len(requested) == 1:
+            reason = "offline"
+            raise RuntimeError(reason)
+        yield StreamChunk(content="Blue.")
+        yield StreamChunk(content="", finish_reason="stop")
+
+    async def speak(fn, chunks, personality, **kwargs):
+        assert "".join([chunk async for chunk in chunks]) == "Blue."
+        return SimpleNamespace(spoken=1, error=None)
+
+    monkeypatch.setattr(runtime, "_stream", stream)
+    orch.llm_runtime = runtime
+    orch._tts_fn_type = "array"
+    orch._tts_fn = lambda *args: None
+    orch._speak_streaming = speak
+    result, _ = await _turn(orch, "What color is the sky?")
+    assert result.reply == "Blue."
+    [turn] = store.recent()
+    assert turn.model == requested[-1] == "fixture-secondary"
+    assert turn.details["model_fallbacks"] == [{"requested": requested[0], "served": requested[1]}]

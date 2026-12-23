@@ -46,7 +46,9 @@ class _Speech:
 
     def synthesize_to_array(self, sentence, personality):
         self.synthesised.append(sentence)
-        return np.zeros(int(0.05 * SR), np.float32), SR
+        # A silent buffer is a failed synthesis. Exercise playback with a short tone.
+        samples = np.arange(int(0.05 * SR), dtype=np.float32)
+        return 0.1 * np.sin(2 * np.pi * 440 * samples / SR), SR
 
 
 class _Runtime:

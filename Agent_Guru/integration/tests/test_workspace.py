@@ -318,11 +318,12 @@ def test_a_turn_that_ends_with_no_record_does_not_stay_working(workspace):
     assert workspace.turns[0]["status"] == "no reply"  # nosec B101
 
 
-def test_a_message_the_queue_turns_away_is_shown(workspace):
+@pytest.mark.parametrize(("status", "message"), [("busy", "One moment."), ("starting", "Still starting up.")])
+def test_a_message_the_queue_turns_away_is_shown(workspace, status, message):
     """It starts no turn, so no event names it and the message just vanished."""
 
     async def full(text, source="typed"):
-        return SimpleNamespace(error="busy", llm_response="One moment.")
+        return SimpleNamespace(error=status, llm_response=message)
 
     workspace.orch.run_text_turn = full
     assert post(workspace, "/api/turn", {"text": "hello"})[0] == 202  # nosec B101
@@ -330,7 +331,7 @@ def test_a_message_the_queue_turns_away_is_shown(workspace):
         if workspace.turns:
             break
         threading.Event().wait(0.01)
-    assert [(t["heard"], t["said"], t["status"]) for t in workspace.turns] == [("hello", "One moment.", "busy")]  # nosec B101
+    assert [(t["heard"], t["said"], t["status"]) for t in workspace.turns] == [("hello", message, status)]  # nosec B101
 
 
 def test_an_install_with_no_audio_library_has_no_microphone_to_mute(workspace):

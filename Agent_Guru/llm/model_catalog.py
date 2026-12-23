@@ -15,7 +15,9 @@ so its answer is always about this machine as it is now.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -57,6 +59,44 @@ def _gpu_memory_mb() -> tuple[float, float]:
         return memory.total / 2**20, memory.used / 2**20
     except Exception:
         return 0.0, 0.0
+
+
+async def warm_local_model(host: str, model: str) -> None:
+    """Prime a local model once without evicting another resident model."""
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    from Agent_Guru.reasoning.llm.generation import OLLAMA_THINK, ollama_options
+
+    log = logging.getLogger(__name__)
+    try:
+        url = urlsplit(host)
+        if (url.scheme not in {"http", "https"} or url.hostname not in {"127.0.0.1", "::1", "localhost"}
+                or url.username is not None or url.query or url.fragment or url.path.strip("/")):
+            return
+        async with httpx.AsyncClient(base_url=host, trust_env=False, timeout=3.0) as client:
+            tags = (await client.get("/api/tags")).raise_for_status().json()["models"]
+            entry = next((item for item in tags if item["name"] in {model, f"{model}:latest"}), None)
+            if not entry or entry.get("remote_host") or entry.get("remote_model") or "cloud" in model.lower():
+                return
+            if (await client.get("/api/ps")).raise_for_status().json()["models"]:
+                return
+            # A one-token probe still left the first assistant prompt timing out.
+            # Exercise prompt batching and decoding without sending any user history.
+            prompt = "The morning train arrived on time. " * 90 + " Reply with the words local model is ready."
+            log.info("Loading %s in Ollama. Local commands remain available.", model)
+            # The cold probe took 229 s under load. Only this background task gets
+            # the extra time. The deadline for actual user prompts is unchanged.
+            async with asyncio.timeout(300):
+                response = await client.post("/api/chat", timeout=httpx.Timeout(300, connect=3), json={
+                    "model": model, "messages": [{"role": "user", "content": prompt}],
+                    "stream": False, "think": OLLAMA_THINK, "options": ollama_options(num_predict=8),
+                })
+                if response.raise_for_status().json().get("done") is True:
+                    log.info("Ollama finished warming %s", model)
+    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        log.warning("Ollama warmup did not complete (%s). The next question will try normally.", type(exc).__name__)
 
 
 def installed(timeout: float = 10.0) -> list[ModelEntry]:

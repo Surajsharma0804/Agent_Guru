@@ -298,3 +298,14 @@ async def test_a_dictated_message_is_sent_not_taken_as_a_fact_about_the_owner(fa
     result, _ = await _turn(orch, "send a message to John saying my name is Ravi")
     assert result.intent.startswith("communication:send_message:John")  # nosec B101
     assert facts.get("name") is None  # nosec B101
+
+
+async def test_fact_acknowledgement_needs_no_second_answer(facts):
+    from unittest.mock import AsyncMock
+
+    orch = _orchestrator()
+    orch._stage_llm = AsyncMock(return_value="irrelevant answer")
+    result, spoken = await _turn(orch, "I live in Pune")
+    typed = await orch.run_text_turn("I live in Pune")
+    assert result.reply == typed.reply == spoken == "Pune - cool, I'll keep that in mind."
+    orch._stage_llm.assert_not_awaited()

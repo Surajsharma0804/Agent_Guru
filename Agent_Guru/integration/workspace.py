@@ -208,11 +208,12 @@ class Workspace:
     def _turned_away(self, text: str, future: Any) -> None:
         """Show a message the queue refused: it starts no turn, so no event ever names it."""
         result = None if future.cancelled() or future.exception() else future.result()
-        if getattr(result, "error", None) == "busy":
+        status = getattr(result, "error", None)
+        if status in {"busy", "starting"}:
             with self.lock:
                 self.seq += 1
                 self.turns.append({"turn": None, "source": SOURCE, "heard": text, "said": result.llm_response or "",
-                                   "sources": [], "status": "busy"})
+                                   "sources": [], "status": status})
 
     def answer(self, body: dict[str, Any]) -> tuple[int, Any]:
         """Answer one waiting question, named by its source and turn."""

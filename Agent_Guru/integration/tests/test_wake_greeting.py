@@ -237,3 +237,33 @@ async def test_a_failed_warm_up_leaves_the_assistant_running(orchestrator):
 
     orchestrator.orch.speech_engine = SimpleNamespace(stt_transcriber=SimpleNamespace(transcribe=broken))
     await orchestrator.orch.warm_voice()
+
+
+async def test_partial_playback_never_restarts_the_reply(orchestrator, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from Agent_Guru.speech.tts.streaming import speak_streaming
+
+    orch = orchestrator.orch
+    orch._tts_fn_type = "array"
+    orch._tts_fn = lambda *args: (np.ones(20), 16000)
+    played = []
+
+    def play(*args):
+        played.append(1)
+        if len(played) == 2:
+            reason = "interrupted"
+            raise OSError(reason)
+
+    async def stream(fn, text, personality):
+        return await speak_streaming(text, fn, play, synth_timeout_s=5)
+
+    monkeypatch.setattr(orch, "_speak_streaming", stream)
+    monkeypatch.setattr(orch, "_stage_tts_whole", AsyncMock())
+    result = await IntegrationOrchestrator._stage_tts(
+        orch, "This is the first sentence. This is the second sentence.", None,
+    )
+    orch._stage_tts_whole.assert_not_awaited()
+    assert result.spoken == 1
+    assert result.error
+    assert len(played) == 2

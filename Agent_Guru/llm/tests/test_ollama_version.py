@@ -8,9 +8,44 @@ from __future__ import annotations
 import logging
 
 import httpx
+import pytest
 
 from Agent_Guru.llm import ollama_version
 from Agent_Guru.llm.ollama_version import TESTED_OLLAMA_VERSION, check_ollama_version
+
+
+@pytest.mark.parametrize("state", ["cold", "resident", "missing", "cloud", "remote", "offline"])
+async def test_warmup_only_contacts_an_idle_local_server_with_installed_weights(monkeypatch, state):
+    import json
+    from Agent_Guru.llm.model_catalog import warm_local_model
+
+    paths = []
+    model = "gemma3:1b"
+
+    def serve(request):
+        paths.append(request.url.path)
+        if state == "offline":
+            raise httpx.ConnectError("offline")
+        if request.url.path == "/api/tags":
+            entry = {"name": model}
+            if state == "cloud":
+                entry["remote_host"] = "example.invalid"
+            return httpx.Response(200, json={"models": [] if state == "missing" else [entry]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": "other"}] if state == "resident" else []})
+        assert request.url.path == "/api/chat"
+        data = json.loads(request.content)
+        assert data["model"] == model
+        assert 1 < data["options"]["num_predict"] <= 8
+        assert len(data["messages"][0]["content"].split()) > 512
+        return httpx.Response(200, json={"done": True})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(serve), **kw))
+    await warm_local_model("https://example.invalid" if state == "remote" else "http://127.0.0.1:11434", model)
+    assert paths.count("/api/chat") == int(state == "cold")
+    if state == "remote":
+        assert paths == []
 
 
 def _client(answer):

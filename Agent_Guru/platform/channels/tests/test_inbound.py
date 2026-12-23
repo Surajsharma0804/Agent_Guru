@@ -285,3 +285,40 @@ async def test_email_reads_new_unseen_mail_without_the_quoted_part(monkeypatch):
     (message,) = await source.fetch()
     assert source.first_uid == 6 and message.text == "What's the weather in Pune?"  # nosec B101
     assert source.allowed(message) and stored == [(b"6", "+FLAGS", "(\\Seen)")]  # nosec B101
+
+
+async def test_channel_uses_the_final_answer_even_for_refusals():
+    from unittest.mock import AsyncMock
+
+    from Agent_Guru.integration.orchestrator import ActionStatus
+
+    stop, orch = asyncio.Event(), Orchestrator()
+    orch.run_text_turn = AsyncMock(side_effect=[
+        SimpleNamespace(reply="Remembered.", llm_response="Wrong.", action_result="Remembered."),
+        SimpleNamespace(llm_response="", action_result=None, action_status=ActionStatus.DENIED),
+    ])
+    source = Script([[Incoming("1", "owner", "remember"), Incoming("1", "owner", "open")]], stop)
+    await serve(source, orch, stop)
+    assert source.replies[0] == ("1", "Remembered.")
+    assert "isn't allowed" in source.replies[1][1]
+
+
+@pytest.mark.parametrize(("kind", "method"), [("Slack", "_history"), ("Discord", "_messages")])
+async def test_independent_channel_progress(monkeypatch, kind, method):
+    monkeypatch.setenv(f"{kind.upper()}_INBOUND_CHANNELS", "1,2")
+    source = getattr(inbound, kind + "Source")()
+    outage = True
+
+    async def fetch(channel, cursor, limit):
+        if channel == "2" and outage:
+            reason = "offline"
+            raise OSError(reason)
+        if cursor:
+            return []
+        return [{"id": "11", "ts": "11", "text": "new", "content": "new"}]
+
+    monkeypatch.setattr(source, method, fetch)
+    assert [m.chat for m in await source.fetch()] == ["1"]
+    outage = False
+    assert [m.chat for m in await source.fetch()] == ["2"]
+    assert await source.fetch() == []

@@ -308,7 +308,7 @@ class TestEveryPortAudioUserHoldsTheLock:
 
         sd = _install(monkeypatch)
         orch = IntegrationOrchestrator(*([None] * 12))
-        orch._tts_fn = lambda text, personality: (np.zeros(2205, np.float32), 22050)
+        orch._tts_fn = lambda text, personality: (np.full(2205, 0.1, np.float32), 22050)
         orch._tts_fn_type = "array"
 
         asyncio.run(orch._stage_tts("Paris is the capital of France.", Personality.GURU))
@@ -322,7 +322,7 @@ class TestEveryPortAudioUserHoldsTheLock:
 
         sd = _install(monkeypatch)
         orch = IntegrationOrchestrator(*([None] * 12))
-        orch._tts_fn = lambda text, personality: (np.zeros(2205, np.float32), 22050)
+        orch._tts_fn = lambda text, personality: (np.full(2205, 0.1, np.float32), 22050)
         orch._tts_fn_type = "array"
         reply = (
             "The capital of France is Paris, on the Seine. "

@@ -259,3 +259,29 @@ class TestGeneratedReply:
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(closed.wait(), timeout=1.0)
+
+
+@pytest.mark.parametrize("failed", [1, 2, 3])
+async def test_playback_failure_preserves_the_played_prefix(failed):
+    attempts = []
+
+    def play(audio, rate):
+        attempts.append(audio)
+        if len(attempts) == failed:
+            reason = "playback interrupted"
+            raise OSError(reason)
+
+    result = await speak_streaming(_reply(3), lambda text: (np.ones(10), RATE), play, synth_timeout_s=5)
+    assert result.error
+    assert not result.complete
+    assert result.spoken == failed - 1
+    assert len(attempts) == failed
+
+
+@pytest.mark.parametrize("sample", [0.0, float("nan"), float("inf")])
+async def test_invalid_speech_never_reaches_playback(sample):
+    played = []
+    with pytest.raises(RuntimeError, match="audio"):
+        await speak_streaming(_reply(2), lambda text: (np.full(20, sample), RATE),
+                              lambda *args: played.append(args), synth_timeout_s=5)
+    assert not played

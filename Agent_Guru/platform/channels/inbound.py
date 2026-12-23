@@ -141,6 +141,24 @@ class TelegramSource(Source):
         return delivery.sent
 
 
+async def _poll_channels(channels: set[str], cursors: dict[str, str], poll: Any) -> list[Incoming]:
+    out = []
+    error = None
+    for channel in sorted(channels):
+        try:
+            cursor, messages = await poll(channel, cursors.get(channel))
+        except Exception as exc:
+            logger.warning("Channel poll failed (%s), retaining cursor", type(exc).__name__)
+            error = exc
+            continue
+        out.extend(messages)
+        if cursor:
+            cursors[channel] = cursor
+    if error and not out:
+        raise error
+    return out
+
+
 class SlackSource(Source):
     """conversations.history on each listed channel; the bot's own messages are never read as the owner's."""
 
@@ -177,17 +195,19 @@ class SlackSource(Source):
             self.latest[channel] = newest[0]["ts"] if newest else f"{time.time():.6f}"
 
     async def fetch(self) -> list[Incoming]:
+        return await _poll_channels(_ids("SLACK_INBOUND_CHANNELS"), self.latest, self._poll)
+
+    async def _poll(self, channel: str, cursor: str | None) -> tuple[str | None, list[Incoming]]:
         out = []
-        for channel in sorted(_ids("SLACK_INBOUND_CHANNELS")):
-            messages = await self._history(channel, self.latest.get(channel), 50)
-            for m in sorted(messages, key=lambda m: float(m.get("ts", 0))):
-                if float(m.get("ts", 0)) <= float(self.latest.get(channel, 0)):
-                    continue
-                self.latest[channel] = m["ts"]
-                if m.get("bot_id") or m.get("subtype") or not (m.get("text") or "").strip():
-                    continue
-                out.append(Incoming(channel, str(m.get("user", "")), m["text"].strip()))
-        return out
+        messages = await self._history(channel, cursor, 50)
+        for m in sorted(messages, key=lambda m: float(m.get("ts", 0))):
+            if float(m.get("ts", 0)) <= float(cursor or 0):
+                continue
+            cursor = m["ts"]
+            if m.get("bot_id") or m.get("subtype") or not (m.get("text") or "").strip():
+                continue
+            out.append(Incoming(channel, str(m.get("user", "")), m["text"].strip()))
+        return cursor, out
 
     async def reply(self, chat: str, text: str) -> bool:
         from Agent_Guru.platform.channels import CHANNELS
@@ -228,16 +248,19 @@ class DiscordSource(Source):
             self.after[channel] = newest[0]["id"] if newest else "0"
 
     async def fetch(self) -> list[Incoming]:
+        return await _poll_channels(_ids("DISCORD_INBOUND_CHANNELS"), self.after, self._poll)
+
+    async def _poll(self, channel: str, cursor: str | None) -> tuple[str | None, list[Incoming]]:
         out = []
-        for channel in sorted(_ids("DISCORD_INBOUND_CHANNELS")):
-            # Snowflake ids grow with time: the largest is the newest.
-            for m in sorted(await self._messages(channel, self.after.get(channel), 50), key=lambda m: int(m["id"])):
-                self.after[channel] = m["id"]
-                author = m.get("author") or {}
-                if author.get("bot") or not (m.get("content") or "").strip():
-                    continue
-                out.append(Incoming(channel, str(author.get("id", "")), m["content"].strip()))
-        return out
+        for m in sorted(await self._messages(channel, cursor, 50), key=lambda m: int(m["id"])):
+            if int(m["id"]) <= int(cursor or 0):
+                continue
+            cursor = m["id"]
+            author = m.get("author") or {}
+            if author.get("bot") or not (m.get("content") or "").strip():
+                continue
+            out.append(Incoming(channel, str(author.get("id", "")), m["content"].strip()))
+        return cursor, out
 
     async def reply(self, chat: str, text: str) -> bool:
         from Agent_Guru.platform.channels import CHANNELS
@@ -449,12 +472,14 @@ async def serve(source: Source, orchestrator: Any, stop: asyncio.Event) -> None:
             try:
                 result = await orchestrator.run_text_turn(
                     message.text[:_MAX_TEXT], source=f"channel:{source.name}:{message.chat}")
-                reply = result.llm_response or (result.action_result if isinstance(result.action_result, str) else "")
+                from Agent_Guru.integration.orchestrator import final_reply
+
+                reply = final_reply(result)
             except Exception:
                 logger.exception("%s turn failed", source.name)
                 reply = "Sorry, something went wrong with that."
             try:
-                if not await source.reply(message.chat, reply or "Done."):
+                if not await source.reply(message.chat, reply):
                     logger.warning("%s reply not delivered", source.name)
             except Exception as exc:
                 logger.warning("%s reply failed: %s", source.name, exc)

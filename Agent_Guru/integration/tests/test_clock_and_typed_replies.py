@@ -48,6 +48,39 @@ async def test_the_clock_allow_does_not_carry_another_step():
         orch.close_scheduler()
 
 
+async def test_cold_model_keeps_clock_available_without_duplicate_inference(monkeypatch):
+    import asyncio
+
+    orch = _orchestrator()
+    ready = asyncio.Event()
+    calls = []
+
+    async def warm(host, model):
+        calls.append(model)
+        await ready.wait()
+
+    async def answer(*args):
+        return "Paris"
+
+    monkeypatch.setenv("OLLAMA_MODEL", "gemma3:1b")
+    monkeypatch.setattr("Agent_Guru.llm.model_catalog.warm_local_model", warm)
+    orch.llm_runtime = SimpleNamespace(infer=answer)
+    try:
+        orch.start_model_warmup("http://127.0.0.1:11434")
+        orch.start_model_warmup("http://127.0.0.1:11434")
+        result = await orch.run_text_turn("What is the capital of France?")
+        assert result.error == "llm_loading" and "loading" in result.reply
+        assert not orch._chat_history
+        assert (await orch.run_text_turn("what time is it")).reply.startswith("It's ")
+        assert calls == ["gemma3:1b"]
+        ready.set()
+        await asyncio.sleep(0)
+        assert (await orch.run_text_turn("What is the capital of France?")).reply == "Paris"
+    finally:
+        ready.set()
+        orch.close_scheduler()
+
+
 def test_a_refused_typed_turn_says_so():
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient

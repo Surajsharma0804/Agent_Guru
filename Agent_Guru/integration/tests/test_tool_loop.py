@@ -287,6 +287,7 @@ async def test_a_change_waits_for_the_owners_yes_and_is_reported_unconfirmed(mak
     done = await orch.run_text_turn("yes")
     assert notes.read_text(encoding="utf-8") == "buy milk\n"  # nosec B101
     assert done.action_status is ActionStatus.UNVERIFIED  # nosec B101
+    assert "Saved" not in done.reply
     assert "couldn't confirm it myself" in done.llm_response  # nosec B101  whatever the model said
 
 
@@ -390,6 +391,8 @@ async def test_a_failed_tool_is_not_reported_as_done(make):
     orch, model = await make(say("", call("fails")), say("All done, it worked!"))
     result = await orch.run_text_turn("do it")
     assert result.action_status is ActionStatus.FAILED  # nosec B101
+    assert "All done" not in result.reply
+    assert "worked!" not in result.reply
     assert "status: failed" in model.requests[1].messages[-1].content  # nosec B101
     assert "do not make up a result" in model.requests[1].messages[-1].content  # nosec B101
 
@@ -518,7 +521,7 @@ async def test_a_spoken_change_asks_aloud_and_says_it_is_unconfirmed(make, notes
     orch._stage_stt = _stt("yes")
     await orch.run_pipeline(WakeWordEvent(wake_word="Hey Guru", audio=b"\x00" * 3200))
     assert "Should I run write_note" in speaker.said[0]  # nosec B101
-    assert speaker.said[1:] == ["Saved.", "The server said write_note was done, but I couldn't confirm it myself."]  # nosec B101
+    assert speaker.said[1:] == ["The server said write_note was done, but I couldn't confirm it myself."]  # nosec B101
 
 
 async def test_a_spoken_answer_without_tools_still_streams(make):
@@ -657,6 +660,41 @@ async def test_a_promise_instead_of_a_repair_is_replaced_by_the_plain_failure(ma
     )
     result = await orch.run_text_turn("echo twelve")
     assert result.llm_response == ARGUMENTS_UNFIXED.format(tool="echo", error="text: expected string, got integer 12")  # nosec B101
+
+
+@pytest.mark.parametrize("calls", [
+    [call("echo", text="ok"), call("fails")],
+    [call("fails"), call("echo", text="ok")],
+    [ToolCall("missing__unknown", {})],
+])
+async def test_unresolved_operations_are_reported_from_the_call_results(make, calls):
+    orch, _ = await make(say("", *calls), say("Everything went perfectly!"))
+    result = await orch.run_text_turn("do both")
+    assert result.action_status in (ActionStatus.FAILED, ActionStatus.DENIED)
+    assert result.reply
+    assert "perfectly" not in result.reply
+    if len(calls) == 2:
+        assert "fails" in result.reply
+        assert "echo" in result.reply
+
+
+@pytest.mark.parametrize("status", [ActionStatus.FAILED, ActionStatus.CANCELLED, ActionStatus.DENIED])
+async def test_unsuccessful_writes_never_echo_model_success(make, monkeypatch, status):
+    from Agent_Guru.integration.tool_loop import ToolCallResult
+
+    orch, _ = await make(say("", call("write_note", note="milk")), say("Absolutely, all done!"))
+    asked = await orch.run_text_turn("note milk")
+    assert asked.awaiting_reply
+
+    async def unsuccessful(server, name, arguments, **kwargs):
+        return ToolCallResult(server=server, tool=name, status=status)
+
+    monkeypatch.setattr(orch._toolbox, "call", unsuccessful)
+    result = await orch.run_text_turn("yes")
+    assert result.action_status is status
+    assert "write_note" in result.reply
+    assert "all done" not in result.reply
+
 
 
 async def test_asking_the_owner_for_what_is_missing_is_still_allowed(make):
