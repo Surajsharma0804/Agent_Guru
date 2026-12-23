@@ -24,6 +24,7 @@ import asyncio
 import functools
 import logging
 import sqlite3
+import sys
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -500,7 +501,8 @@ class HTTPPool:
             limit_per_host=self.max_connections_per_host,
             ttl_dns_cache=300,  # Cache DNS for 5 minutes
             keepalive_timeout=self.keepalive_timeout,
-            enable_cleanup_closed=True,
+            # CPython fixed transport cleanup in 3.12.8 and 3.13.1.
+            enable_cleanup_closed=sys.version_info < (3, 12, 8) or sys.version_info[:3] == (3, 13, 0),
         )
 
         # Create timeout configuration

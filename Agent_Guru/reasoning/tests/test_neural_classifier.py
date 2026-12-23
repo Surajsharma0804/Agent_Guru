@@ -229,7 +229,7 @@ class TestNeuralIntentClassifierInit:
         ids = torch.zeros((1, seq), dtype=torch.int64)
         torch.onnx.export(TinyClassifier().eval(), (ids, torch.ones_like(ids)), str(path),
                           input_names=["input_ids", "attention_mask"], output_names=["logits"],
-                          dynamo=False)
+                          dynamo=True)
 
         session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
         assert [i.name for i in session.get_inputs()] == ["input_ids", "attention_mask"]  # nosec B101

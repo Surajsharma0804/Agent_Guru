@@ -84,7 +84,8 @@ class TestTaskModelGeneratorProperties:
     # inputs, which is surprising and hides bugs). Widening the scope removes
     # the hazard rather than suppressing the warning about it.
     @pytest.fixture(scope="class")
-    def generator(self) -> TaskModelGenerator:
+    @staticmethod
+    def generator() -> TaskModelGenerator:
         """Create TaskModelGenerator instance."""
         return TaskModelGenerator()
 
@@ -92,7 +93,8 @@ class TestTaskModelGeneratorProperties:
     # Intent shared across generated inputs, so the health check's hazard does
     # not apply and does not need suppressing.
     @pytest.fixture(scope="class")
-    def sample_intent(self) -> Intent:
+    @staticmethod
+    def sample_intent() -> Intent:
         """Create sample intent for testing."""
         return Intent(
             intent_type=IntentType.SET_TIMER,

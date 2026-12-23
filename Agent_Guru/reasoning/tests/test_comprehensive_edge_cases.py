@@ -96,6 +96,7 @@ class TestVerificationLayerEdgeCases:
             category="test",
         )
         
+        llm_client.generate.return_value.text = '{"issues": []}'
         # Verify - should accept valid dependency chain
         result = await verifier.verify_plan(task, "test input")
         
@@ -148,6 +149,7 @@ class TestVerificationLayerEdgeCases:
             category="app",
         )
         
+        llm_client.generate.return_value.text = '{"issues": []}'
         # Verify - may detect conflicting actions depending on verifier logic
         result = await verifier.verify_plan(task, "test input")
         

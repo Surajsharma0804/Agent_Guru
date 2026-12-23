@@ -160,9 +160,8 @@ class TestDatasetGenerator:
         generator.save_dataset(train, val, test, output_dir=temp_dir)
         
         # Read and verify content
-        with open(Path(temp_dir, "train.txt", encoding='utf-8'), 'r', encoding='utf-8') as f:
-            content = f.read()
-            assert "set_timer\ttest utterance" in content  # nosec B101
+        content = Path(temp_dir, "train.txt").read_text(encoding="utf-8")
+        assert "set_timer\ttest utterance" in content  # nosec B101
     
     def test_get_intent_distribution(self, generator):
         """Test getting intent distribution."""
