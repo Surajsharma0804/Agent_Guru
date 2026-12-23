@@ -98,9 +98,12 @@ class AudioFeatureExtractor:
         try:
             import librosa  # type: ignore[import]
 
-            # MFCCs
+            # Match librosa's centered zero padding even for clips shorter than
+            # a single window. Changing the FFT size would change the features.
+            short = len(audio) < self._n_fft
             mfcc = librosa.feature.mfcc(
-                y=audio,
+                y=np.pad(audio, self._n_fft // 2) if short else audio,
+                center=not short,
                 sr=sample_rate,
                 n_mfcc=self._n_mfcc,
                 hop_length=self._hop_length,
@@ -111,8 +114,12 @@ class AudioFeatureExtractor:
             # Zero-crossing rate
             zcr = librosa.feature.zero_crossing_rate(audio, hop_length=self._hop_length)
             # Spectral centroid (normalized)
+            centroid_fft = 2048
+            short = len(audio) < centroid_fft
             centroid = librosa.feature.spectral_centroid(
-                y=audio,
+                y=np.pad(audio, centroid_fft // 2) if short else audio,
+                n_fft=centroid_fft,
+                center=not short,
                 sr=sample_rate,
                 hop_length=self._hop_length,
             ) / (sample_rate / 2.0)
