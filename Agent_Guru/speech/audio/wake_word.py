@@ -1,4 +1,5 @@
-﻿"""Wake word detection for Agent Guru.
+﻿# Copyright 2026 Suraj Sharma
+"""Wake word detection for Agent Guru.
 
 Backends in priority order, each used only when it can hear the configured
 wake words themselves:
@@ -140,6 +141,7 @@ class WakeWordError(GuruSpeechError):
 # call -- a fixed property of the model, not configurable via
 # WakeWordConfig.frame_length. See get_frame_length()'s docstring.
 _OWW_CHUNK_SIZE = 1280
+_OWW_LOWPASS = np.array([1, 4, 6, 4, 1], dtype=np.float32) / 16
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +232,8 @@ class WakeWordDetector:
         # openWakeWord model, loaded when the backend is chosen, and the
         # phrase each of its model names stands for
         self._oww_model: Any | None = None
+        self._oww_samples_after_peak = 0
+        self._oww_pending = np.zeros(len(_OWW_LOWPASS) - 1, dtype=np.float32)
         self._oww_phrases: dict[str, str] = {}
 
         # Whisper tiny model (lazy-initialised)
@@ -497,6 +501,9 @@ class WakeWordDetector:
         if self._vosk_recognizer is not None:
             self._vosk_recognizer.Reset()
         self._energy_buffer.clear()
+        self._oww_pending = np.zeros(len(_OWW_LOWPASS) - 1, dtype=np.float32)
+        if self._oww_model is not None:
+            self._oww_model.reset()
         self._last_detection_time = 0.0
 
     def start_cooldown(self) -> None:
@@ -509,34 +516,12 @@ class WakeWordDetector:
         stream holds 2 to 2.5 s of audio that arrived during the turn, the
         end of the spoken reply included.
         """
+        # Command capture or a muted microphone interrupted the wake stream.
+        self._oww_pending = np.zeros(len(_OWW_LOWPASS) - 1, dtype=np.float32)
         self._last_detection_time = time.time()
 
     def get_frame_length(self) -> int:
-        """Return the required audio frame length in samples.
-
-        BUG FIX (Round 15): this used to always return
-        `config.frame_length` (512 samples / 32ms @ 16kHz) regardless of
-        which backend is active. The openwakeword backend, however,
-        internally requires an 80ms (1280-sample) chunk per inference
-        call -- an inherent requirement of that model, unrelated to
-        config.frame_length. A caller that (reasonably) sizes its capture
-        buffer to whatever this method returns would, on the openwakeword
-        backend, hand `_detect_openwakeword()` a buffer shorter than its
-        required chunk size; `range(0, len(audio) - chunk_size + 1,
-        chunk_size)` is then empty, the model is never invoked, and
-        `detect()` silently returns None on every single call forever --
-        wake-word detection permanently and silently disabled, with
-        nothing logged to explain why. This is a realistic failure mode:
-        openwakeword is the second-priority backend (selected whenever
-        it's installed and no Porcupine access key is configured -- a very
-        plausible offline-first default), and a sibling module
-        (speech/audio/pipeline.py) hardcodes a 512-sample ring-buffer frame
-        size that would trigger exactly this. Fixed by making this
-        backend-aware so callers who follow the documented contract get a
-        size the active backend can actually use. See also the defensive
-        warning log added in `_detect_openwakeword()` for callers that
-        don't call this getter at all.
-        """
+        """Return the backend's frame size. Shorter reads accumulate until a frame is ready."""
         if self._backend == "openwakeword":
             return _OWW_CHUNK_SIZE
         return self.config.frame_length
@@ -638,42 +623,25 @@ class WakeWordDetector:
                 msg = "openWakeWord model not loaded"
                 raise WakeWordError(msg)
 
-            # openWakeWord expects 16kHz int16 audio in chunks
-            audio_int16 = (audio * 32767).astype(np.int16)
-
-            # Process in 80ms chunks (1280 samples at 16kHz)
+            # Keep the filter history with the partial frame so a microphone
+            # read boundary never introduces a transient into the next score.
+            samples = np.concatenate((self._oww_pending, audio))
+            history = len(_OWW_LOWPASS) - 1
             chunk_size = _OWW_CHUNK_SIZE
+            end = (len(samples) - history) // chunk_size * chunk_size
+            self._oww_pending = samples[end:].copy()
+            if not end:
+                return None
+            filtered = np.convolve(samples[: end + history], _OWW_LOWPASS, mode="valid")
+            audio_int16 = (np.clip(filtered, -1, 1) * 32767).astype(np.int16)
             best_name, max_score = "", 0.0
-            n_chunks = 0
-            for start in range(0, len(audio_int16) - chunk_size + 1, chunk_size):
+            for start in range(0, end, chunk_size):
                 chunk = audio_int16[start : start + chunk_size]
                 prediction = self._oww_model.predict(chunk)
-                n_chunks += 1
                 for name, score in prediction.items():
                     if score > max_score:
                         best_name, max_score = name, float(score)
-
-            # BUG FIX (Round 15): if the caller handed us fewer samples than
-            # one openWakeWord chunk, the loop above never executes and this
-            # method silently returns None -- indistinguishable from "no
-            # wake word present." That used to happen on every call whenever
-            # a caller sized its buffers from get_frame_length()'s old,
-            # backend-unaware value (or from a hardcoded 512-sample buffer
-            # elsewhere, e.g. speech/audio/pipeline.py's ring buffer). Now
-            # that get_frame_length() is backend-aware this should no
-            # longer happen in practice, but this warning stays as a
-            # diagnostic safety net for any caller that doesn't use it.
-            if n_chunks == 0:
-                logger.warning(
-                    "openWakeWord: got %d samples but need >= %d (80ms @ %dHz) per "
-                    "inference call -- no inference performed this call. Ensure the "
-                    "caller sizes its audio buffer using get_frame_length(), which "
-                    "now returns the openwakeword-specific chunk size while this "
-                    "backend is active.",
-                    len(audio_int16),
-                    chunk_size,
-                    self.config.sample_rate,
-                )
+                        self._oww_samples_after_peak = len(samples) - history - start - chunk_size
 
             if not fire:
                 return None
@@ -701,6 +669,7 @@ class WakeWordDetector:
         except Exception:
             logger.exception("openWakeWord error - falling back to MFCC")
             self._oww_model = None
+            self._oww_pending = np.zeros(len(_OWW_LOWPASS) - 1, dtype=np.float32)
             self._backend = "mfcc"
             return await self._detect_mfcc(audio, now)
 
@@ -736,7 +705,7 @@ class WakeWordDetector:
         return None
 
     async def _detect_vosk(self, audio: np.ndarray, now: float) -> WakeWordDetection | None:
-        """Detect using Vosk keyword spotting.
+        r"""Detect using Vosk keyword spotting.
 
         BUG FIX (Round 15): the wake-word match used to be plain substring
         containment (`if phrase in text`) against the live Vosk transcript.
@@ -1019,13 +988,14 @@ class WakeWordDetector:
 
             # Use cached instance - injected at startup or loaded on first call
             if not hasattr(self, "_whisper_tiny") or self._whisper_tiny is None:
-                from Agent_Guru.speech.stt.whisper_stt import cuda_trial, prepare_cuda_runtime
+                from Agent_Guru.speech.stt.whisper_stt import (
+                    cuda_trial,
+                    load_whisper_model,
+                    prepare_cuda_runtime,
+                )
 
-                def _load_tiny(device: str, compute_type: str) -> "WhisperModel":
-                    try:
-                        return WhisperModel("tiny", device=device, compute_type=compute_type, local_files_only=True)
-                    except Exception:
-                        return WhisperModel("tiny", device=device, compute_type=compute_type)
+                def _load_tiny(device: str, compute_type: str) -> WhisperModel:
+                    return load_whisper_model(WhisperModel, "tiny", device, compute_type)
 
                 # Was gated on torch.cuda.is_available() and trusted the CUDA
                 # load. With a CUDA torch build but no CUDA 12 libraries (the

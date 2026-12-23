@@ -201,3 +201,22 @@ async def test_other_captures_still_keep_audio_without_speech() -> None:
     # Follow-up answers and the default settings are unchanged: a recording
     # above near-silence still goes to STT.
     assert await capture_command(Mic(signal((9.0, SOFT))), vad=AmplitudeScorer())
+
+
+@pytest.mark.parametrize("onset", [1.05, 1.19, 1.24, 1.25, 2.91, 2.99])
+async def test_short_command_at_greeting_boundary(monkeypatch, onset):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from Agent_Guru.speech.audio import command_capture
+
+    mic = Mic(signal((onset, QUIET), (0.35, SPEECH), (4, QUIET)))
+    mic.uses_fallback_detector = True
+    monkeypatch.setattr(command_capture, "load_silero", AmplitudeScorer)
+    orch = SimpleNamespace(wake_phrase_alone=AsyncMock(return_value=False), greet=AsyncMock())
+    audio, greeted = await command_capture.listen_after_wake(orch, mic, "Hey Guru", WAKE)
+    assert not greeted
+    assert audio.startswith(WAKE.tobytes())
+    samples = np.frombuffer(audio[len(WAKE) * 4:], np.float32)
+    assert np.count_nonzero(np.abs(samples) > 0.1) >= 3600
+    orch.greet.assert_not_awaited()

@@ -15,16 +15,13 @@ from __future__ import annotations
 import asyncio
 import sys
 import types
-from typing import TYPE_CHECKING
 
 import numpy as np
+import pytest
 
 from Agent_Guru.speech import wake_word_manager as wwm
 from Agent_Guru.speech.audio.wake_word import WakeWordConfig
 from Agent_Guru.speech.models import PersonalityType
-
-if TYPE_CHECKING:
-    import pytest
 
 SR = 16_000
 
@@ -370,3 +367,41 @@ async def test_the_listen_loop_wakes_again_after_the_stream_dies(monkeypatch):
     assert wakes, "never woke after the input stream failed"
     assert manager.is_listening is False
     assert sd.streams[0].reads == 3
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+async def test_stop_joins_reads_and_reopens_before_restart(monkeypatch, recovering):
+    import threading
+
+    sd = FakeSounddevice(["ok", "ok", "ok"])
+    _install(monkeypatch, sd)
+    manager = wwm.WakeWordManager(wwm.WakeWordManagerConfig(platform="windows"))
+    await manager.initialize()
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    capture = manager._audio_capture
+    if recovering:
+        capture._mark_stream_failed("fixture")
+        capture._next_reopen_at = 0
+    target, method = (sd, "InputStream") if recovering else (capture._stream, "read")
+    original = getattr(target, method)
+
+    def pause(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, pause)
+    await manager.start_listening()
+    await asyncio.wait_for(entered.wait(), 3)
+    stopping = asyncio.create_task(manager.stop_listening())
+    try:
+        await asyncio.sleep(0.05)
+        assert not stopping.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(stopping, 3)
+    assert capture._stream is None
+    await manager.start_listening()
+    assert manager._audio_capture is not capture
+    await manager.stop_listening()

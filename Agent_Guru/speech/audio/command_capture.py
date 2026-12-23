@@ -1,3 +1,4 @@
+# Copyright 2026 Suraj Sharma
 """Record the spoken command after a wake word, stopping when the speaker stops.
 
 This lived in main.py as _capture_command_with_vad. It read the microphone in
@@ -111,6 +112,17 @@ class _SileroProbability:
 _silero_lock = threading.Lock()
 _silero: _SileroProbability | None = None
 _silero_failed = False
+
+
+def load_wake_scorer() -> SpeechProbability | None:
+    """Keep wake checks independent of the active command's recurrent state."""
+    try:
+        from silero_vad import load_silero_vad
+
+        return _SileroProbability(load_silero_vad(onnx=True))
+    except Exception as exc:
+        logger.warning("Wake speech check unavailable (%s). Using wake scores alone.", type(exc).__name__)
+        return None
 
 
 def load_silero() -> SpeechProbability | None:
@@ -229,6 +241,13 @@ async def capture_command(
             )
             break
         if not turn.speech_found and elapsed >= s.no_speech_seconds:
+            # A word can straddle the greeting decision or the final wake
+            # deadline. Finish classifying it with this turn's audio and VAD.
+            if not s.keep_without_speech and elapsed < s.no_speech_seconds + s.min_speech_seconds + FRAME_SECONDS:
+                recent = turn.speech_seconds > 0 and turn.silence_seconds < FRAME_SECONDS * 2
+                tail = pieces[-1][-FRAME_SAMPLES:] if raw else pending
+                if recent or (tail.size and np.sqrt(np.mean(tail**2)) >= s.energy_threshold):
+                    continue
             logger.info("VAD: no speech in %.1f s - stopping", elapsed)
             break
 

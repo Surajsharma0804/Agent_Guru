@@ -1,3 +1,4 @@
+# Copyright 2026 Suraj Sharma
 """Wake word manager for Agent Guru - multi-platform continuous detection.
 
 Wraps the low-level :class:`~Agent_Guru.speech.audio.wake_word.WakeWordDetector`
@@ -40,6 +41,7 @@ import numpy as np
 
 from Agent_Guru.platform.platform_detector import PlatformDetector
 
+from .audio import command_capture
 from .audio.portaudio_lock import reinitialise_if_idle
 from .audio.wake_word import WakeWordConfig, WakeWordDetector
 from .models import PersonalityType, WakeWordDetection
@@ -199,6 +201,7 @@ class _AudioCapture:
         self._duration = duration
         self._platform = platform_name
         self._stream: Any = None
+        self.retired = False
         self._pyaudio_instance: Any = None
         # Lost-stream state, read by WakeWordManager to tell the user. See
         # _mark_stream_failed(). failing_since is None while the mic works.
@@ -237,7 +240,7 @@ class _AudioCapture:
             Float32 array of shape ``(n_samples,)`` normalised to [-1, 1].
 
         """
-        n_samples = int(self._sample_rate * (seconds if seconds else self._duration))
+        n_samples = int(self._sample_rate * (seconds or self._duration))
         if self._platform in ("windows", "macos", "linux"):
             return self._capture_desktop(n_samples)
         if self._platform == "android":
@@ -548,6 +551,9 @@ class _AudioCapture:
                 attempt, exc, delay,
             )
             return False
+        if self.retired:
+            stream.close()
+            return False
         self._stream = stream
         self._pyaudio_instance = None
         logger.warning(
@@ -719,6 +725,12 @@ class WakeWordManager:
         self._power_mode: PowerMode = PowerMode.SLEEP
         self._is_listening: bool = False
         self._listen_task: asyncio.Task[None] | None = None
+        self._lifecycle = asyncio.Lock()
+        self._device_lock = asyncio.Lock()
+        self._wake_lock = asyncio.Lock()
+        self._wake_vad: command_capture.SpeechProbability | None = None
+        self._wake_context = np.empty(0, dtype=np.float32)
+        self._wake_generation = 0
         self._last_detection: WakeWordDetection | None = None
         self._initialized: bool = False
         self._mic_loss_reported: bool = False
@@ -742,7 +754,31 @@ class WakeWordManager:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    @staticmethod
+    async def _join(worker: asyncio.Task[Any]) -> Any:
+        # Cancelling an asyncio waiter does not stop a native microphone call.
+        cancelled = False
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancelled = True
+        result = worker.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
+
+    async def _device_call(self, capture: _AudioCapture, method: str, *args: Any) -> Any:
+        async with self._device_lock:
+            if method != "close" and (capture is not self._audio_capture or getattr(capture, "retired", False)):
+                raise asyncio.CancelledError
+            return await self._join(asyncio.create_task(asyncio.to_thread(getattr(capture, method), *args)))
+
     async def initialize(self) -> None:
+        async with self._lifecycle:
+            await self._initialize()
+
+    async def _initialize(self) -> None:
         """Initialize the detector and audio capture.
 
         Must be called before :meth:`start_listening` or :meth:`detect`.
@@ -756,6 +792,8 @@ class WakeWordManager:
             return
 
         self._detector = WakeWordDetector(self._config.wake_word_config)
+        if self._detector._backend == "openwakeword":
+            self._wake_vad = await asyncio.to_thread(command_capture.load_wake_scorer)
 
         sample_rate = self._config.wake_word_config.sample_rate
         self._audio_capture = _AudioCapture(
@@ -768,7 +806,7 @@ class WakeWordManager:
         # (device enumeration, stream setup). Running it directly in this
         # `async def` froze the whole event loop for that entire time -- and
         # this is the wake-word path, so the freeze lands squarely on audio.
-        await asyncio.to_thread(self._audio_capture.open)
+        await self._device_call(self._audio_capture, "open")
         self._initialized = True
         logger.info(
             "WakeWordManager initialized - backend=%s, platform=%s",
@@ -777,6 +815,10 @@ class WakeWordManager:
         )
 
     async def start_listening(self) -> None:
+        async with self._lifecycle:
+            await self._start_listening()
+
+    async def _start_listening(self) -> None:
         """Start the continuous background listening loop.
 
         The loop runs in low-power (SLEEP) mode, polling audio at
@@ -819,7 +861,7 @@ class WakeWordManager:
             )
             # Same blocking device open as in initialize(); this one runs on
             # every stop/start cycle, i.e. repeatedly during normal use.
-            await asyncio.to_thread(self._audio_capture.open)
+            await self._device_call(self._audio_capture, "open")
 
         self._is_listening = True
         self._power_mode = PowerMode.SLEEP
@@ -828,7 +870,16 @@ class WakeWordManager:
 
     async def stop_listening(self) -> None:
         """Stop the continuous listening loop and release audio resources."""
+        async with self._lifecycle:
+            await self._join(asyncio.create_task(self._stop_listening(asyncio.current_task())))
+
+    async def _stop_listening(self, caller: asyncio.Task[Any] | None) -> None:
         self._is_listening = False
+        self._wake_generation += 1
+        if self._audio_capture is not None:
+            self._audio_capture.retired = True
+        if self._listen_task is caller:
+            self._listen_task = None
         if self._listen_task is not None:
             self._listen_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -836,8 +887,12 @@ class WakeWordManager:
             self._listen_task = None
 
         if self._audio_capture is not None:
-            self._audio_capture.close()
-            self._audio_capture = None
+            capture, self._audio_capture = self._audio_capture, None
+            await self._device_call(capture, "close")
+
+        if self._detector is not None and self._detector._backend == "openwakeword":
+            self._wake_context = np.empty(0, dtype=np.float32)
+            self._detector.reset()
 
         # BUG-026: do NOT reset _initialized here. Stopping the listening loop
         # is a separate concern from the initialization state - resetting it
@@ -878,10 +933,17 @@ class WakeWordManager:
             if self._audio_capture is None:
                 msg = "Audio capture not available"
                 raise RuntimeError(msg)
-            audio = self._audio_capture.capture()
+            audio = await self._device_call(self._audio_capture, "capture")
 
         t_start = time.perf_counter()
-        detection = await self._detector.detect(audio)
+        if self._wake_vad is not None and self._detector._backend == "openwakeword":
+            generation = self._wake_generation
+            async with self._wake_lock:
+                if self._muted or generation != self._wake_generation or not len(audio):
+                    return None
+                detection = await self._check_wake_speech(self._detector, audio, self._wake_vad)
+        else:
+            detection = await self._detector.detect(audio)
         latency_ms = (time.perf_counter() - t_start) * 1000
 
         if detection is not None:
@@ -895,6 +957,34 @@ class WakeWordManager:
             )
 
         return detection
+
+    async def _check_wake_speech(
+        self, detector: WakeWordDetector, audio: np.ndarray, scorer: command_capture.SpeechProbability,
+    ) -> WakeWordDetection | None:
+        generation = self._wake_generation
+        previous = detector._last_detection_time
+        candidate = await detector.detect(audio)
+        # A score can peak just after the read containing the spoken phrase.
+        context = np.concatenate((self._wake_context, audio))
+        window = int(1.5 * command_capture.SAMPLE_RATE)
+        self._wake_context = context[-window:].copy()
+        if candidate is None:
+            return None
+
+        accepted = False
+        try:
+            # Later speech in this read cannot confirm an earlier score.
+            end = len(context) - detector._oww_samples_after_peak
+            phrase = context[max(0, end - window):end]
+            check = asyncio.to_thread(command_capture.holds_speech, phrase, scorer)
+            accepted = await self._join(asyncio.create_task(check)) and generation == self._wake_generation
+        finally:
+            if not accepted and detector._last_detection_time == candidate.timestamp:
+                detector._last_detection_time = previous
+        if not accepted:
+            return None
+        self._wake_context = np.empty(0, dtype=np.float32)
+        return candidate
 
     async def calibrate_noise_floor(self, seconds: float = 3.0) -> NoiseCalibration | None:
         """Measure the room through the microphone and set the wake threshold from it.
@@ -920,9 +1010,8 @@ class WakeWordManager:
             return None
         capture = self._audio_capture
         chunks = max(1, math.ceil(seconds / self._config.audio_capture_duration))
-        loop = asyncio.get_running_loop()
         audio = np.concatenate(
-            [await loop.run_in_executor(None, capture.capture) for _ in range(chunks)],
+            [await self._device_call(capture, "capture") for _ in range(chunks)],
         )
         if capture.failing_since is not None:
             logger.warning("Microphone calibration skipped: the microphone is not delivering audio")
@@ -1070,10 +1159,10 @@ class WakeWordManager:
         if self._audio_capture is None or self._muted:
             return b""
 
-        loop = asyncio.get_running_loop()
+        capture = self._audio_capture
         captured: list[np.ndarray] = []
         for _ in range(chunks):
-            chunk = await loop.run_in_executor(None, self._audio_capture.capture, seconds)
+            chunk = await self._device_call(capture, "capture", seconds)
             captured.append(chunk)
 
         combined = np.concatenate(captured).astype(np.float32)
@@ -1125,6 +1214,8 @@ class WakeWordManager:
         """
         if muted != self._muted:
             self._muted = muted
+            self._wake_generation += 1
+            self._wake_context = np.empty(0, dtype=np.float32)
             logger.warning("Microphone %s by the owner", "muted" if muted else "unmuted")
 
     @property
@@ -1201,7 +1292,7 @@ class WakeWordManager:
                 if self._muted:
                     if self._audio_capture is not None:
                         capture, self._audio_capture = self._audio_capture, None
-                        await asyncio.to_thread(capture.close)
+                        await self._device_call(capture, "close")
                         logger.info("Microphone closed while muted")
                     await asyncio.sleep(max(poll_interval, 0.1))
                     continue
@@ -1211,7 +1302,7 @@ class WakeWordManager:
                         duration=self._config.audio_capture_duration,
                         platform_name=self._config.platform,
                     )
-                    await asyncio.to_thread(self._audio_capture.open)
+                    await self._device_call(self._audio_capture, "open")
                     if self._detector is not None:
                         # Not woken by the first sound in the room after unmuting.
                         self._detector.start_cooldown()
@@ -1222,8 +1313,7 @@ class WakeWordManager:
                     # for audio_capture_duration seconds). Running it on the
                     # event loop directly blocks ALL async tasks. Offload to a
                     # thread so only this coroutine is suspended, not the loop.
-                    loop = asyncio.get_running_loop()
-                    audio = await loop.run_in_executor(None, self._audio_capture.capture)
+                    audio = await self._device_call(self._audio_capture, "capture")
                     await self._report_microphone_health()
                     detection = await self.detect(audio)
                     if detection is None:
