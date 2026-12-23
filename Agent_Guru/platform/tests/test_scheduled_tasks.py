@@ -326,7 +326,8 @@ async def test_an_approved_action_runs_once_at_its_time(store):
     runner = Runner("done")
     manager = _manager(store, runner)
     task = await _action(manager)
-    await asyncio.sleep(0.25)
+    await asyncio.wait_for(manager._tasks[task.reminder_id], 5)
+    assert await manager._run(task) == "skipped"
     assert runner.calls == [("home", "valve", {"zone": 1})]  # nosec B101
     assert manager.said == ["Your scheduled task, water the plants, is done."]  # nosec B101
     assert task.reminder_id not in _kept(store)  # nosec B101  a one-off action is done with
@@ -374,8 +375,9 @@ async def test_the_policy_is_asked_again_when_an_action_runs(store):
 async def test_an_unverified_action_is_reported_as_such_and_not_retried(store):
     runner = Runner(status="unverified")
     manager = _manager(store, runner)
-    await _action(manager)
-    await asyncio.sleep(0.3)
+    task = await _action(manager)
+    await asyncio.wait_for(manager._tasks[task.reminder_id], 5)
+    assert await manager._run(task) == "skipped"
     assert len(runner.calls) == 1  # nosec B101
     assert manager.said == ["Your scheduled task, water the plants, ran, but I couldn't confirm it worked."]  # nosec B101
     manager.close()
@@ -630,3 +632,70 @@ async def test_a_watch_whose_tool_failed_still_says_so(store):
                                    every_s=MIN_CHECK_INTERVAL_S, first_in_s=3600, notify_when="met")
     assert await manager._run(task) == "failed"  # nosec B101
     assert manager.said == ["Your check, the Delhi rain watch, didn't work this time."]  # nosec B101
+
+
+@pytest.mark.parametrize(("month", "day", "hour", "fold", "target", "delay"), [
+    (3, 8, 0, 0, "04:00", 10800), (11, 1, 0, 0, "04:00", 18000),
+    (3, 8, 0, 0, "02:30", None), (11, 1, 0, 0, "01:30", 5400),
+    (11, 1, 1, 0, "01:00", 3600), (11, 1, 1, 1, "01:30", 1800),
+])
+def test_reminder_delay_across_clock_changes(monkeypatch, *, month, day, hour, fold, target, delay):
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("America/New_York")
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, month, day, hour, tzinfo=zone, fold=fold)
+
+    monkeypatch.setattr(datetime, "datetime", Clock)
+    assert ReminderManager._parse_time_to_delay(target) == delay
+
+
+async def test_first_recurrence_must_precede_expiry(store, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    manager = _manager(store)
+    try:
+        with pytest.raises(ValueError, match="approval"):
+            await _action(manager, fire_in=604800, expires_in=604800, every_s=604800)
+        assert not manager.list_reminders()
+    finally:
+        await manager.shutdown()
+
+
+async def test_expired_recurrence_stays_suspended_after_restart(store, monkeypatch):
+    manager = _manager(store)
+    try:
+        task = await _action(manager, fire_in=600, expires_in=900, every_s=600)
+        later = time.time() + 901
+        monkeypatch.setattr(time, "time", lambda: later)
+        await manager._run(task)
+        assert not _kept(store)[task.reminder_id]["enabled"]
+        assert len(manager.said) == 1
+        assert not manager.set_enabled(task.reminder_id, True)
+    finally:
+        await manager.shutdown()
+    again = _manager(store)
+    try:
+        await again.restore()
+        assert not again.list_reminders()[0].enabled
+        assert not again.said
+    finally:
+        await again.shutdown()
+
+
+async def test_task_identifier_printed_by_cli_can_be_cancelled(store, monkeypatch, capsys):
+    from Agent_Guru.utils import commands, path_utils
+
+    manager = _manager(store)
+    try:
+        await _action(manager, fire_in=600)
+        monkeypatch.setattr(path_utils, "app_data_dir", lambda *a, **kw: store)
+        assert commands.tasks([]) == 0
+        identifier = capsys.readouterr().out.split()[0]
+        assert manager.cancel_reminder(identifier)
+        assert manager.list_reminders() == []
+    finally:
+        await manager.shutdown()

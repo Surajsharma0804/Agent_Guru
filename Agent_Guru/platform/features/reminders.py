@@ -881,6 +881,8 @@ class ReminderManager:
         task = self._reminders.get(task_id)
         if task is None or task.fired or (task.kind == SAY and task.notices):
             return False
+        if enabled and task.kind == ACTION and task.every_s and self._approval_problem(task):
+            return False
         if task.enabled == enabled:
             return True
         task = task.updated(enabled=True) if enabled else self._stop_occurrence(task, retire=False)
@@ -921,6 +923,9 @@ class ReminderManager:
             msg = f"an action repeats at most every {int(MIN_CHECK_INTERVAL_S // 60)} minutes"
             raise ValueError(msg)
         now = time.time()
+        if every_s is not None and max(fire_at, now) >= approval_expires_at:
+            msg = "The first run must be before approval expires. Choose an earlier start."
+            raise ValueError(msg)
         return self._add(Reminder(
             reminder_id=f"action_{uuid.uuid4().hex[:12]}", message=message, fire_at=fire_at, kind=ACTION,
             every_s=every_s, server=server, tool=tool, arguments=dict(arguments),
@@ -1002,7 +1007,8 @@ class ReminderManager:
         task = task.with_notice(key, _Notice(task.fire_at, "pending", text) if text else None)
         task = task.updated(running=None, runs=[*task.runs, run][-RUNS_KEPT:])
         if task.every_s and not retire:
-            return task.updated(fire_at=_next_occurrence(task.fire_at, task.every_s, now))
+            return task.updated(fire_at=_next_occurrence(task.fire_at, task.every_s, now),
+                                enabled=task.enabled and run.get("status") != "expired")
         return task.updated(enabled=False, fired=True)
 
     def _commit_task(self, task: Reminder) -> None:
@@ -1132,7 +1138,14 @@ class ReminderManager:
             if status != "success":
                 return status, "check failed", f"Your check, {task.message}, didn't work this time.", None
             output = str(getattr(result, "output", "") or "")
-            digest = hashlib.sha256(output.encode("utf-8")).hexdigest()
+            compared = output
+            if task.notify_when == "changed" and (task.server, task.tool) == ("guru", "weather"):
+                # The source number and observation clock change independently
+                # of the conditions. Keep the complete report for delivery.
+                compared = re.sub(r"^\[S\d+\] ", "", output)
+                compared = re.sub(r"; updated [^)\n]+\)\nPlace:", ")\nPlace:", compared)
+                compared = re.sub(r"(?m)^Now \([^)\n]+ local time\):", "Now:", compared)
+            digest = hashlib.sha256(compared.encode("utf-8")).hexdigest()
             text = self._check_notice(task, output, digest != task.last_result)
             return status, "notification requested" if text else "nothing to report", text, digest
 
@@ -1173,7 +1186,7 @@ class ReminderManager:
             return "it was never approved by you"
         if approval.get("fingerprint") != action_fingerprint(task.server, task.tool, task.arguments):
             return "it changed after you approved it"
-        if time.time() > float(approval.get("expires_at", 0)):
+        if time.time() >= float(approval.get("expires_at", 0)):
             return "your approval has expired"
         return ""
 
@@ -1578,7 +1591,7 @@ class ReminderManager:
         # The owner's clock, not UTC: "3pm" was read as 3 pm UTC, so in India
         # (UTC+5:30) "remind me at 11:59 pm" said at 22:32 was set for 05:29
         # the next morning.
-        now = datetime.datetime.now().astimezone()
+        now = datetime.datetime.now()
 
         # Try "3pm", "3:30pm", "3:30 pm", "15:30"
         # fullmatch, not match+"$": Python's "$" also matches just before a
@@ -1611,11 +1624,21 @@ class ReminderManager:
             else:
                 hour, minute = int(groups[0]), int(groups[1])
 
+            if minute > 59 or hour > 23 or (has_minutes is not None and not 1 <= int(groups[0]) <= 12):
+                return None
+            # Compare instants. A clock change can give a local time two
+            # valid occurrences or none on the requested day.
+            instant = now.timestamp()
             target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if target <= now:
-                target += datetime.timedelta(days=1)  # next occurrence
-
-            return (target - now).total_seconds()
+            for _ in range(2):
+                times = {target.replace(fold=fold).timestamp() for fold in (0, 1)}
+                valid = sorted(t for t in times if datetime.datetime.fromtimestamp(t, now.tzinfo) == target)
+                if not valid:
+                    return None
+                for candidate in valid:
+                    if candidate > instant:
+                        return candidate - instant
+                target += datetime.timedelta(days=1)
 
         return None
 

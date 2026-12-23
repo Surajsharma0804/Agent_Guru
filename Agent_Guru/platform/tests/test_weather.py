@@ -202,3 +202,32 @@ def test_the_words_said_for_each_condition():
     assert describe_condition("temperature_above", 40) == "tell you only when it is above 40 degrees"
     assert describe_condition("none") == "tell you what it finds each time"
     assert MET == "Condition met:"
+
+
+@pytest.mark.parametrize("words", [
+    "Tell me the weather in Delhi now", "Let me know the weather in Pune today",
+    "Tell me if it is raining in Mumbai right now",
+    "watch the temperature in Paris above 40 K", "watch the temperature in Paris above 1000 F",
+    "watch the temperature in Paris below 5.2.7", "watch the temperature in Paris above 10 and below 20",
+])
+def test_no_unrequested_or_ambiguous_watch(words):
+    assert watch_from_words(words) is None
+
+
+@pytest.mark.parametrize(("limit", "degrees"), [("100 F", 340 / 9), ("42°F", 50 / 9), ("-4 Fahrenheit", -20),
+                                                ("35.25 degrees Celsius", 35.25)])
+def test_weather_watch_uses_the_complete_temperature(limit, degrees):
+    watch = watch_from_words(f"watch the temperature in Paris every hour and tell me if it goes above {limit}")
+    assert watch.degrees == pytest.approx(degrees)
+
+
+@pytest.mark.parametrize("code", [71, 73, 75, 77, 85, 86, 96, 99])
+async def test_solid_precipitation_does_not_trigger_a_rain_alert(code):
+    report = await _delhi(weather_code=code, precipitation=1.5)
+    assert not check_condition(report, "rain")[0]
+
+
+def test_watch_threshold_immediately_after_place():
+    watch = watch_from_words("Monitor the temperature in New York above 100 F")
+    assert watch.place == "New York"
+    assert watch.degrees == pytest.approx(340 / 9)

@@ -132,6 +132,12 @@ class TaskTools:
         else:
             if name == "schedule_check" and target.risk is not ToolRisk.READ_ONLY:
                 problems.append(f"{tool} changes things; a check may only use a read-only tool")
+        if name == "schedule_action" and arguments.get("every_minutes"):
+            delay = arguments.get("in_minutes")
+            if delay is None and not arguments.get("at_time"):
+                delay = arguments["every_minutes"]
+            if isinstance(delay, (int, float)) and delay * 60 >= REPEAT_APPROVAL_S:
+                problems.append("the first run must be before approval expires in seven days")
         if name == "schedule_check" and _contains_without_text(arguments):
             problems.append(_CONTAINS_NEEDS_TEXT)
         if name == "schedule_check" and not problems and tool.endswith("__weather"):
@@ -201,6 +207,8 @@ class TaskTools:
             condition = str(target_arguments.get("condition") or "none")
             degrees = target_arguments.get("degrees")
             said = describe_condition(condition, degrees if isinstance(degrees, (int, float)) else None)
+            if condition == "none" and arguments.get("notify_when") == "changed":
+                said = "tell you only if it changes"
             return f"check the weather in {place} {every(arguments.get('every_minutes'))} and {said}"
         if name == "schedule_check":
             when = every(arguments.get("every_minutes"))
@@ -321,8 +329,9 @@ class TaskTools:
         from Agent_Guru.platform.features.reminders import ACTION_GRACE_S, ReminderManager
 
         target = await self._target(tool, arguments)
+        now = time.time()
         if in_minutes is not None:
-            fire_at = time.time() + in_minutes * 60
+            fire_at = now + in_minutes * 60
         elif at_time:
             delay = ReminderManager._parse_time_to_delay(at_time)
             if delay is None:
@@ -330,12 +339,12 @@ class TaskTools:
                 raise ValueError(msg)
             fire_at = time.time() + delay
         elif every_minutes is not None:
-            fire_at = time.time() + every_minutes * 60
+            fire_at = now + every_minutes * 60
         else:
             msg = "say when: in_minutes, at_time or every_minutes"
             raise ValueError(msg)
         every_s = every_minutes * 60 if every_minutes else None
-        expires = time.time() + REPEAT_APPROVAL_S if every_s else fire_at + ACTION_GRACE_S
+        expires = now + REPEAT_APPROVAL_S if every_s else fire_at + ACTION_GRACE_S
         # Reached only after the tool loop asked the owner and they said yes
         # on their own turn (this tool is not read-only), so the approval is
         # theirs, of exactly these arguments.

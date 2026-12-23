@@ -284,3 +284,13 @@ async def test_every_problem_with_a_check_is_reported_at_once(setup):
     await orch.run_text_turn("tell me every hour if it rains in Delhi")
     told = model.requests[1].messages[-1].content
     assert "do not fit the tool" in told and "contains needs contains_text" in told  # nosec B101
+
+
+async def test_weekly_action_requires_a_valid_first_run_before_confirmation(setup):
+    weekly = _schedule(every_minutes=10080)
+    del weekly.arguments["in_minutes"]
+    orch, _, _ = await setup.build(("", [weekly]), ("", [weekly]))
+    result = await orch.run_text_turn("Every week, note that I need milk")
+    assert not result.awaiting_reply
+    assert "approval" in result.reply
+    assert not orch._reminders().list_reminders()

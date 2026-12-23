@@ -212,8 +212,8 @@ async def get_weather(place: str, *, client: Any = None, timeout_s: float = TIME
 #: schema checker refuses regular expressions (a server's pattern could take unbounded time).
 WATCHED = ("none", "rain", "temperature_above", "temperature_below")
 DEGREES_RANGE = (-50, 60)
-#: WMO codes that mean water is falling now: drizzle, rain, showers, thunderstorms.
-RAIN_CODES = frozenset({51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99})
+#: Precipitation alone may be snow, sleet or hail.
+RAIN_CODES = frozenset({51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82})
 #: The first line of a report checked against a condition starts with one of these; the
 #: scheduler speaks a watched check only when it starts with MET.
 MET, NOT_MET = "Condition met:", "Condition not met:"
@@ -233,7 +233,7 @@ def check_condition(report: WeatherReport, condition: str, degrees: float | None
     unit = report.units.get("temperature_2m", "")
     now = f"{report.conditions}, {report.temperature:g}{unit}"
     if condition == "rain":
-        raining = report.weather_code in RAIN_CODES or bool(report.precipitation)
+        raining = report.weather_code in RAIN_CODES
         said = f"It is raining in {report.place} now ({now})." if raining else f"No rain in {report.place} now ({now})."
         return raining, said
     problem = condition_problem(condition, degrees)
@@ -269,20 +269,26 @@ class WeatherWatch:
     condition: str
     every_minutes: int
     degrees: float | None = None
+    changes_only: bool = False
 
 
 _WEATHER_WORDS = re.compile(r"\b(weather|rain\w*|temperature|degrees|baarish|barish|mausam)\b|बारिश|मौसम", re.IGNORECASE)
 _RAIN_WORDS = re.compile(r"\b(rains?|raining|rainy|rainfall|baarish|barish)\b|बारिश", re.IGNORECASE)
-_ABOVE = re.compile(r"\b(?:above|over|more than|higher than|exceeds?|crosses|goes (?:above|over|past)|hotter than)"
-                    r"\s+(-?\d{1,2}(?:\.\d)?)", re.IGNORECASE)
-_BELOW = re.compile(r"\b(?:below|under|less than|lower than|drops? (?:below|under)|falls? (?:below|under)|"
-                    r"colder than)\s+(-?\d{1,2}(?:\.\d)?)", re.IGNORECASE)
+_THRESHOLD = re.compile(
+    r"\b(?:(?P<above>above|over|more than|higher than|exceeds?|crosses|goes past|hotter than)"
+    r"|below|under|less than|lower than|colder than)\b", re.IGNORECASE,
+)
+_LIMIT = re.compile(
+    r"\s+([+-]?\d+(?:\.\d+)?)\s*(?:°|degrees?\b)?\s*(fahrenheit|celsius|[fc])?"
+    r"(?=\s*(?:$|[.?!,](?!\d)|\b(?:in|at|every|and|hourly|please|for)\b))", re.IGNORECASE,
+)
+_CHANGES = re.compile(r"\b(?:if|when|whenever)\s+(?:(?:the\s+)?weather|it|anything)\s+changes\b", re.IGNORECASE)
 _EVERY = re.compile(r"\bevery\s+(?:(\d{1,4})\s+)?(minutes?|mins?|hours?|hrs?)\b|\b(hourly|har ghante)\b", re.IGNORECASE)
 _WATCH = re.compile(r"\bkeep (?:an eye|checking|watching|track)\b|\b(?:watch|monitor)\b|"
-                    r"\b(?:tell|let|alert|notify|inform|ping)\s+me\b", re.IGNORECASE)
+                    r"\b(?:tell|let|alert|notify|inform|ping)\s+me(?:\s+know)?(?:\s+only)?\s+(?:if|when|whenever)\b", re.IGNORECASE)
 _PLACE = re.compile(r"\b(?:in|at|for)\s+([A-Za-z][A-Za-z.'-]*(?:\s+[A-Za-z][A-Za-z.'-]*){0,3}?)"
                     r"(?=\s+(?:every|each|hourly|and|if|when|whenever|tell|let|please|till|until|today|now|"
-                    r"har|mein|ke)\b|\s*[?.,!]|\s*$)", re.IGNORECASE)
+                    r"above|below|over|under|higher|lower|exceeds?|crosses|har|mein|ke)\b|\s*[?.,!]|\s*$)", re.IGNORECASE)
 _NOT_PLACES = frozenset({"the", "a", "an", "it", "me", "case", "degrees", "celsius", "minutes", "hours", "hour"})
 
 
@@ -298,7 +304,10 @@ def watch_from_words(text: str) -> WeatherWatch | None:
     if not _WEATHER_WORDS.search(text):
         return None
     every = _EVERY.search(text)
-    if every is None and _WATCH.search(text) is None:
+    changes_only = bool(_CHANGES.search(text))
+    if every is None and not changes_only and (
+        _WATCH.search(text) is None or re.search(r"\b(?:now|currently|right this minute)\b", text, re.IGNORECASE)
+    ):
         return None
     place = None
     for match in _PLACE.finditer(text):
@@ -309,12 +318,21 @@ def watch_from_words(text: str) -> WeatherWatch | None:
     if place is None:
         return None
     degrees = None
-    if _RAIN_WORDS.search(text):
+    limits = list(_THRESHOLD.finditer(text))
+    rain = bool(_RAIN_WORDS.search(text))
+    if len(limits) + rain + changes_only > 1:
+        return None
+    if rain:
         condition = "rain"
-    elif (above := _ABOVE.search(text)) is not None:
-        condition, degrees = "temperature_above", float(above.group(1))
-    elif (below := _BELOW.search(text)) is not None:
-        condition, degrees = "temperature_below", float(below.group(1))
+    elif limits:
+        threshold = limits[0]
+        limit = _LIMIT.match(text, threshold.end())
+        if not limit:
+            return None
+        condition = "temperature_above" if threshold["above"] else "temperature_below"
+        degrees = float(limit[1])
+        if (limit[2] or "").lower().startswith("f"):
+            degrees = (degrees - 32) * 5 / 9
     else:
         condition = "none"
     if degrees is not None and not DEGREES_RANGE[0] <= degrees <= DEGREES_RANGE[1]:
@@ -323,4 +341,5 @@ def watch_from_words(text: str) -> WeatherWatch | None:
     if every is not None and every.group(2):
         count = int(every.group(1) or 1)
         minutes = count if every.group(2).lower().startswith("min") else count * 60
-    return WeatherWatch(place=place, condition=condition, every_minutes=max(5, min(minutes, 10080)), degrees=degrees)
+    return WeatherWatch(place=place, condition=condition, every_minutes=max(5, min(minutes, 10080)), degrees=degrees,
+                        changes_only=changes_only)
