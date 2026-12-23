@@ -80,6 +80,10 @@ tracer = trace.get_tracer(__name__)
 _UNSET: Any = object()
 
 
+def _local_now() -> datetime:
+    return datetime.now(UTC).astimezone()
+
+
 def _convert_tool_to_action_model(base_tool: BaseTool) -> ActionTool:
     """Convert tools.base.Tool to models.action.Tool for safety gate.
 
@@ -434,6 +438,7 @@ class ReasoningEngine:
             # still asked for gemma3, and Ollama swapped the two in and out of
             # a 4 GB GPU on every turn.
             config = OllamaProviderConfig(
+                host=os.environ.get("AGENT_GURU_OLLAMA_HOST", "127.0.0.1"),
                 timeout_seconds=ollama_timeout,
                 max_retries=1,  # No retries on local - fail fast, let caller handle
             )
@@ -681,8 +686,27 @@ class ReasoningEngine:
         """
         fast_path_start = time.perf_counter()
 
-        # Check cache first (using extracted cache module)
-        cache_key = generate_cache_key(normalized_input.text, normalized_input.source.value)
+        # Clock answers expire at the next minute or midnight, even on a cache hit.
+        if intent.intent_type.value in {"query_time", "query_date"}:
+            now = _local_now()
+            if intent.intent_type.value == "query_time":
+                answer = f"The current time is {now:%I:%M %p %Z}."
+            else:
+                answer = f"Today is {now:%A, %B %d, %Y}."
+            latency_ms = (time.perf_counter() - fast_path_start) * 1000
+            self._fast_path_latency_sum += latency_ms
+            return ReasoningResult(
+                response=answer,
+                confidence=intent.confidence,
+                stage_latencies={"clock": latency_ms},
+            )
+
+        # A hit bypasses tool selection and the user's safety decision. Keep user
+        # boundaries unambiguous even when IDs or prompts contain delimiters.
+        owner = normalized_input.user_id
+        cache_key = generate_cache_key(
+            f"{len(owner)}:{owner}:{normalized_input.text}", normalized_input.source.value,
+        )
         cached_response = self._response_cache.get(cache_key)
 
         if cached_response:
@@ -956,11 +980,10 @@ class ReasoningEngine:
             return None
 
         try:
-            from datetime import datetime
-
             with self.latency_controller.stage_context(PipelineStage.REASONING) as timer:
-                current_time = datetime.now(tz=UTC).strftime("%I:%M %p")
-                current_date = datetime.now(tz=UTC).strftime("%A, %B %d, %Y")
+                now = _local_now()
+                current_time = now.strftime("%I:%M %p %Z")
+                current_date = now.strftime("%A, %B %d, %Y")
                 personality_name = normalized_input.metadata.get("personality", "guru").capitalize()
 
                 system_context = f"""You are {personality_name}, a friendly and helpful AI companion - like talking to a smart friend!
@@ -1012,10 +1035,14 @@ Now respond to the user's message in this friendly, conversational style (NO EMO
                     normalized_input.text,
                 )
 
-                llm_response = await asyncio.wait_for(
-                    self.llm_reasoning.llm_provider.generate(llm_request),
-                    timeout=10.0,
-                )
+                from Agent_Guru.reasoning.llm.providers.ollama_provider import OllamaProvider
+
+                provider = self.llm_reasoning.llm_provider
+                # The outer deadline must allow the configured local inference budget.
+                timeout = 10.0
+                if isinstance(provider, OllamaProvider):
+                    timeout = max(timeout, provider.config.timeout_seconds)
+                llm_response = await asyncio.wait_for(provider.generate(llm_request), timeout=timeout)
                 stage_latencies["custom_reasoning_local"] = timer.elapsed_ms()
 
                 logger.info(

@@ -78,6 +78,7 @@ from Agent_Guru.reasoning.intent.neural_classifier import (  # noqa: E402
 from Agent_Guru.reasoning.learning.feedback_store import FeedbackStore  # noqa: E402
 from Agent_Guru.reasoning.learning.online_learner import OnlineLearner  # noqa: E402
 from Agent_Guru.reasoning.llm.generation import ollama_model  # noqa: E402
+from Agent_Guru.reasoning.llm.timeouts import intent_timeout  # noqa: E402
 from Agent_Guru.reasoning.models.intent import Entity, Intent, IntentType  # noqa: E402
 
 
@@ -98,7 +99,7 @@ class IntentEngineConfig:
 
     """
 
-    patterns_file: str = "Agent_Guru/reasoning/data/intent_patterns.yaml"
+    patterns_file: str = str(Path(__file__).parent.parent / "data" / "intent_patterns.yaml")
     neural_config: ClassifierConfig | None = None
     ner_config: NERConfig | None = None
     llm_config: LLMFallbackConfig | None = None
@@ -161,7 +162,9 @@ class IntentDetectionEngine:
             config: Engine configuration (uses defaults if None)
 
         """
-        self.config = config or IntentEngineConfig()
+        self.config = config or IntentEngineConfig(
+            enable_neural=os.environ.get("AGENT_GURU_DISABLE_NEURAL_INTENT") != "1",
+        )
 
         # Components (initialized lazily)
         self.fast_router: FastIntentRouter | None = None
@@ -378,8 +381,13 @@ class IntentDetectionEngine:
             )
         return LLMFallbackConfig(
             provider="ollama",
+            ollama_host=os.environ.get("AGENT_GURU_OLLAMA_HOST", "127.0.0.1"),
             model=model,
-            timeout_ms=45000.0,
+            timeout_ms=(
+                intent_timeout() * 1000
+                if os.environ.get("AGENT_GURU_INTENT_TIMEOUT_SECONDS")
+                else 45000.0
+            ),
         )
 
     def _init_online_learning(self) -> None:

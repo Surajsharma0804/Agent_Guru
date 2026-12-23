@@ -36,7 +36,6 @@ from typing import Annotated
 
 import structlog
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, status
-from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry import trace
 from prometheus_client import Counter, Histogram, generate_latest
 from starlette.responses import Response
@@ -82,6 +81,10 @@ processing_duration = Histogram(
 
 # Global app instance
 _app: FastAPI | None = None
+
+async def _current_user_id(user: Annotated[dict, Depends(get_current_user)]) -> str:
+    return user["user_id"]
+
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -134,15 +137,6 @@ def create_app(
         lifespan=_lifespan,
     )
 
-    # Add CORS middleware
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],  # Configure appropriately for production
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
     # Store dependencies
     app.state.reasoning_engine = reasoning_engine or get_reasoning_engine()
     app.state.conversation_manager = conversation_manager or get_conversation_manager()
@@ -174,6 +168,13 @@ def create_app(
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
+    async def check_conversation(user_id: str, conversation_id: str | None) -> None:
+        if conversation_id is None:
+            return
+        state = await app.state.conversation_manager.get_state(conversation_id)
+        if state is None or state.user_id != user_id:
+            raise HTTPException(status_code=403, detail="Access denied")
+
     # Process endpoint
     @app.post(
         "/v1/process",
@@ -188,7 +189,7 @@ def create_app(
     )
     async def process_request(
         request: ProcessRequest,
-        user_id: Annotated[str, Depends(get_current_user)],
+        user_id: Annotated[str, Depends(_current_user_id)],
     ) -> ProcessResponse:
         """Process user input through the reasoning pipeline.
 
@@ -222,70 +223,70 @@ def create_app(
             ```
 
         """
+        return await process_input(request, user_id, "/v1/process", "POST")
+
+    async def process_input(
+        request: ProcessRequest, user_id: str, endpoint: str, method: str,
+    ) -> ProcessResponse:
         start_time = time.perf_counter()
-
-        try:
-            # Validate user_id matches token
-            if request.user_id != user_id:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="User ID mismatch",
-                )
-
-            # Create raw input
-            raw_input = RawInput(
-                content=request.text,
-                source=InputSource(request.source),
-                user_id=request.user_id,
-                timestamp=datetime.now(tz=UTC),
-                metadata=request.metadata,
+        # Validate user_id matches token
+        if request.user_id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User ID mismatch",
             )
 
-            # Process through reasoning engine
-            result = await app.state.reasoning_engine.process(raw_input)
+        await check_conversation(user_id, request.conversation_id)
 
-            # Track metrics
-            duration = time.perf_counter() - start_time
-            request_counter.labels(
-                endpoint="/v1/process",
-                method="POST",
-                status="success",
-            ).inc()
-            request_duration.labels(
-                endpoint="/v1/process",
-                method="POST",
-            ).observe(duration)
-            processing_duration.labels(
-                fast_path=str(result.fast_path),
-            ).observe(result.total_latency_ms / 1000.0)
+        # Create raw input
+        raw_input = RawInput(
+            content=request.text,
+            source=InputSource(request.source),
+            user_id=user_id,
+            timestamp=datetime.now(tz=UTC),
+            metadata=request.metadata,
+        )
 
-            # Log request
-            logger.info(
-                "api_request_completed",
-                endpoint="/v1/process",
-                user_id=user_id,
-                latency_ms=duration * 1000,
-                fast_path=result.fast_path,
-                trace_id=result.trace_id,
-            )
+        # Process through reasoning engine
+        result = await app.state.reasoning_engine.process(raw_input)
 
-            # Return response
-            return ProcessResponse(
-                response=result.response,
-                confidence=result.confidence,
-                intent_type=result.intent.intent_type.value if result.intent else None,
-                success=result.success,
-                fast_path=result.fast_path,
-                latency_ms=result.total_latency_ms,
-                stage_latencies=result.stage_latencies,
-                trace_id=result.trace_id,
-                timestamp=result.timestamp,
-            )
+        # Track metrics
+        duration = time.perf_counter() - start_time
+        request_counter.labels(
+            endpoint=endpoint,
+            method=method,
+            status="success",
+        ).inc()
+        request_duration.labels(
+            endpoint=endpoint,
+            method=method,
+        ).observe(duration)
+        processing_duration.labels(
+            fast_path=str(result.fast_path),
+        ).observe(result.total_latency_ms / 1000.0)
 
-        except HTTPException:
-            raise
-            # Track error
-            # Log error
+        # Log request
+        logger.info(
+            "api_request_completed",
+            endpoint=endpoint,
+            user_id=user_id,
+            latency_ms=duration * 1000,
+            fast_path=result.fast_path,
+            trace_id=result.trace_id,
+        )
+
+        # Return response
+        return ProcessResponse(
+            response=result.response,
+            confidence=result.confidence,
+            intent_type=result.intent.intent_type.value if result.intent else None,
+            success=result.success,
+            fast_path=result.fast_path,
+            latency_ms=result.total_latency_ms,
+            stage_latencies=result.stage_latencies,
+            trace_id=result.trace_id,
+            timestamp=result.timestamp,
+        )
 
     # Conversations endpoint
     @app.get(
@@ -299,7 +300,7 @@ def create_app(
     )
     async def get_conversation(
         conversation_id: str,
-        user_id: Annotated[str, Depends(get_current_user)],
+        user_id: Annotated[str, Depends(_current_user_id)],
     ) -> ConversationResponse:
         """Get conversation state.
 
@@ -370,7 +371,7 @@ def create_app(
         tags=["Conversations"],
     )
     async def list_conversations(
-        user_id: Annotated[str, Depends(get_current_user)],
+        user_id: Annotated[str, Depends(_current_user_id)],
         limit: int = 10,
     ) -> list[ConversationResponse]:
         """List user's conversations.
@@ -428,7 +429,7 @@ def create_app(
     )
     async def get_task_status(
         task_id: str,
-        user_id: Annotated[str, Depends(get_current_user)],
+        user_id: Annotated[str, Depends(_current_user_id)],
     ) -> TaskStatusResponse:
         """Get async task status.
 
@@ -484,7 +485,7 @@ def create_app(
         tags=["Monitoring"],
     )
     async def get_statistics(
-        user_id: Annotated[str, Depends(get_current_user)],
+        user_id: Annotated[str, Depends(_current_user_id)],
     ) -> dict:
         """Get engine statistics.
 
@@ -513,66 +514,21 @@ def create_app(
     @app.websocket("/v1/ws")
     async def websocket_route(
         websocket: WebSocket,
-        user_id: str,
+        user_id: str | None = None,
         conversation_id: str | None = None,
     ) -> None:
-        """WebSocket endpoint for real-time updates.
+        """Authenticate with Authorization: Bearer or X-API-Key during the upgrade."""
+        # Browser WebSockets do not enforce the HTTP same-origin policy.
+        origins = websocket.headers.getlist("origin")
+        scheme = "https" if websocket.url.scheme == "wss" else "http"
+        if origins and origins != [f"{scheme}://{websocket.url.netloc}"]:
+            await websocket.close(code=1008)
+            return
 
-        This endpoint provides real-time bidirectional communication for:
-        - Streaming responses
-        - Progress updates for long-running tasks
-        - Connection heartbeat monitoring
-        - State recovery on reconnection
+        async def process_message(request: ProcessRequest, owner: str) -> ProcessResponse:
+            return await process_input(request, owner, "/v1/ws", "WS")
 
-        Args:
-            websocket: WebSocket connection
-            user_id: User identifier (query parameter)
-            conversation_id: Optional conversation ID (query parameter)
-
-        Example:
-            ```javascript
-            // Connect to WebSocket
-            const ws = new WebSocket(
-                'ws://localhost:8000/v1/ws?user_id=user_123&conversation_id=conv_456'
-            );
-
-            // Handle connection
-            ws.onopen = () => {
-                console.log('Connected');
-            };
-
-            // Handle messages
-            ws.onmessage = (event) => {
-                const message = JSON.parse(event.data);
-                console.log('Received:', message);
-
-                if (message.type === 'progress') {
-                    console.log('Progress:', message.data.progress);
-                } else if (message.type === 'response') {
-                    console.log('Response:', message.data);
-                }
-            };
-
-            // Send request
-            ws.send(JSON.stringify({
-                type: 'request',
-                data: {
-                    text: 'set a timer for 5 minutes',
-                },
-                request_id: 'req_123',
-            }));
-
-            // Handle heartbeat
-            ws.onmessage = (event) => {
-                const message = JSON.parse(event.data);
-                if (message.type === 'ping') {
-                    ws.send(JSON.stringify({type: 'pong'}));
-                }
-            };
-            ```
-
-        """
-        await websocket_endpoint(websocket, user_id, conversation_id)
+        await websocket_endpoint(websocket, user_id, conversation_id, process_message, check_conversation)
 
     return app
 

@@ -29,13 +29,18 @@ Version: 1.0.0
 """
 
 import asyncio
-import json
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 import structlog
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.security.utils import get_authorization_scheme_param
 from pydantic import BaseModel, Field
+
+from Agent_Guru.reasoning.api.auth import get_api_key_manager, get_current_user, verify_token
+from Agent_Guru.reasoning.api.models import ProcessRequest, ProcessResponse
 
 logger = structlog.get_logger(__name__)
 
@@ -149,7 +154,7 @@ class ConnectionManager:
         )
 
         # Start heartbeat task if not running
-        if self._heartbeat_task is None or self._heartbeat_task.done():
+        if self.connection_metadata and (self._heartbeat_task is None or self._heartbeat_task.done()):
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
         logger.info(
@@ -181,6 +186,10 @@ class ConnectionManager:
         # Remove metadata
         if websocket in self.connection_metadata:
             del self.connection_metadata[websocket]
+        if not self.connection_metadata and self._heartbeat_task is not None:
+            if self._heartbeat_task is not asyncio.current_task():
+                self._heartbeat_task.cancel()
+            self._heartbeat_task = None
 
         logger.info(
             "websocket_disconnected",
@@ -202,6 +211,13 @@ class ConnectionManager:
             message: Message to send
 
         """
+        metadata = self.connection_metadata.get(websocket)
+        if metadata is None:
+            return
+        if not _still_authorized(websocket, metadata["user_id"]):
+            await self.disconnect(websocket)
+            await websocket.close(code=1008)
+            return
         try:
             await websocket.send_json(message.model_dump(mode="json"))
         except Exception as e:
@@ -230,46 +246,13 @@ class ConnectionManager:
             return
 
         # Send to all user's connections
-        disconnected = []
-        for websocket in self.active_connections[user_id]:
-            try:
-                await websocket.send_json(message.model_dump(mode="json"))
-            except Exception as e:
-                logger.exception(
-                    "send_to_user_failed",
-                    user_id=user_id,
-                    error=str(e),
-                )
-                disconnected.append(websocket)
-        # Clean up disconnected connections
-        for websocket in disconnected:
-            await self.disconnect(websocket)
+        for websocket in tuple(self.active_connections[user_id]):
+            await self.send_message(websocket, message)
 
     async def broadcast(self, message: WebSocketMessage) -> None:
-        """Broadcast message to all connections.
-
-        Time Complexity: O(n) where n is total connections
-
-        Args:
-            message: Message to broadcast
-
-        """
-        disconnected = []
-
-        for user_id, connections in self.active_connections.items():
-            for websocket in connections:
-                try:
-                    await websocket.send_json(message.model_dump(mode="json"))
-                except Exception as e:
-                    logger.exception(
-                        "broadcast_failed",
-                        user_id=user_id,
-                        error=str(e),
-                    )
-                    disconnected.append(websocket)
-        # Clean up disconnected connections
-        for websocket in disconnected:
-            await self.disconnect(websocket)
+        """Send to a snapshot because connections can close during each await."""
+        for websocket in tuple(self.connection_metadata):
+            await self.send_message(websocket, message)
 
     async def send_progress(
         self,
@@ -350,7 +333,7 @@ class ConnectionManager:
 
         Sends ping messages and removes stale connections.
         """
-        while not self._shutdown:
+        while not self._shutdown and self._heartbeat_task is asyncio.current_task():
             try:
                 await asyncio.sleep(self.heartbeat_interval)
 
@@ -358,8 +341,13 @@ class ConnectionManager:
                 now = time.time()
                 stale_connections = []
 
-                for websocket, metadata in self.connection_metadata.items():
-                    # Check if connection is stale (no heartbeat for 2x interval)
+                for websocket, metadata in tuple(self.connection_metadata.items()):
+                    if not _still_authorized(websocket, metadata["user_id"]):
+                        stale_connections.append(websocket)
+                        continue
+                    # The reader cannot consume a pong while awaiting inference.
+                    if metadata.get("processing"):
+                        continue
                     if now - metadata["last_heartbeat"] > self.heartbeat_interval * 2:
                         stale_connections.append(websocket)
                         continue
@@ -385,6 +373,10 @@ class ConnectionManager:
                         user_id=self.connection_metadata.get(websocket, {}).get("user_id"),
                     )
                     await self.disconnect(websocket)
+                    try:
+                        await websocket.close(code=1008)
+                    except (WebSocketDisconnect, RuntimeError):
+                        pass
 
             except Exception as e:
                 logger.exception(
@@ -422,104 +414,106 @@ def get_connection_manager() -> ConnectionManager:
         _connection_manager = ConnectionManager()
     return _connection_manager
 
+def _credentials(websocket: WebSocket) -> tuple[HTTPAuthorizationCredentials | None, str | None]:
+    headers = websocket.headers
+    scheme, token = get_authorization_scheme_param(headers.get("authorization"))
+    key = headers.get("x-api-key")
+    if (
+        len(headers.getlist("authorization")) + len(headers.getlist("x-api-key")) != 1
+        or (not key and (scheme.lower() != "bearer" or not token))
+    ):
+        raise HTTPException(status_code=401)
+    if key:
+        return None, key
+    return HTTPAuthorizationCredentials(scheme=scheme, credentials=token), None
+
+
+def _still_authorized(websocket: WebSocket, owner: str) -> bool:
+    """Check expiry and revocation without charging outbound frames to the request quota."""
+    try:
+        credentials, key = _credentials(websocket)
+        if credentials:
+            return verify_token(credentials.credentials).user_id == owner
+        record = get_api_key_manager().validate_key(key or "")
+        return record is not None and record.user_id == owner
+    except HTTPException:
+        return False
+
+
 async def websocket_endpoint(
     websocket: WebSocket,
-    user_id: str,
-    conversation_id: str | None = None,
+    user_id: str | None,
+    conversation_id: str | None,
+    process: Callable[[ProcessRequest, str], Awaitable[ProcessResponse]],
+    check_conversation: Callable[[str, str | None], Awaitable[None]],
 ) -> None:
-    """WebSocket endpoint handler.
-
-    This function handles WebSocket connections for real-time updates.
-    It supports:
-    - Streaming responses
-    - Progress updates
-    - Heartbeat monitoring
-    - State recovery
-
-    Args:
-        websocket: WebSocket connection
-        user_id: User identifier
-        conversation_id: Optional conversation ID
-
-    Example:
-        ```javascript
-        const ws = new WebSocket('ws://localhost:8000/v1/ws?user_id=user_123');
-
-        ws.onmessage = (event) => {
-            const message = JSON.parse(event.data);
-            console.log('Received:', message);
-        };
-
-        ws.send(JSON.stringify({
-            type: 'request',
-            data: {
-                text: 'set a timer for 5 minutes',
-            },
-            request_id: 'req_123',
-        }));
-        ```
-
-    """
-    manager = get_connection_manager()
+    """Bind the connection to header credentials. Query IDs can only narrow access."""
+    manager = websocket.app.state.connection_manager
+    try:
+        credentials, key = _credentials(websocket)
+        owner = (await get_current_user(credentials, key))["user_id"]
+        if not owner or (user_id is not None and user_id != owner):
+            raise HTTPException(status_code=403)
+        await check_conversation(owner, conversation_id)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
 
     try:
-        # Connect
-        await manager.connect(websocket, user_id, conversation_id)
-
-        # Message loop
-        while True:
-            try:
-                # Receive message with timeout to detect dead connections
-                try:
-                    data = await asyncio.wait_for(
-                        websocket.receive_text(),
-                        timeout=120.0,  # P2-23: 2-minute receive timeout
-                    )
-                except asyncio.TimeoutError:
-                    logger.warning("websocket_receive_timeout", user_id=user_id)
-                    break
-                message_dict = json.loads(data)
-
-                # Update heartbeat
-                if websocket in manager.connection_metadata:
-                    manager.connection_metadata[websocket]["last_heartbeat"] = time.time()
-
-                # Handle message types
-                message_type = message_dict.get("type")
-
-                if message_type == "pong":
-                    # Heartbeat response - already updated above
-                    continue
-
-                if message_type == "request":
-                    # Process request (handled by application logic)
-                    logger.info(
-                        "websocket_request_received",
-                        user_id=user_id,
-                        request_id=message_dict.get("request_id"),
-                    )
-                    # Application should handle this via the reasoning engine
-
-                else:
-                    logger.warning(
-                        "unknown_message_type",
-                        user_id=user_id,
-                        message_type=message_type,
-                    )
-
-            except WebSocketDisconnect:
-                logger.info(
-                    "websocket_disconnect_received",
-                    user_id=user_id,
-                )
+        await manager.connect(websocket, owner, conversation_id)
+        while websocket in manager.connection_metadata:
+            frame = await asyncio.wait_for(websocket.receive(), timeout=120.0)
+            if frame["type"] == "websocket.disconnect":
                 break
-    except Exception as e:
-        logger.exception(
-            "websocket_connection_error",
-            user_id=user_id,
-            error=str(e),
-            exc_info=True,
-        )
+            if websocket not in manager.connection_metadata:
+                break
+            manager.connection_metadata[websocket]["last_heartbeat"] = time.time()
+            request_id = None
+            try:
+                message = WebSocketMessage.model_validate_json(frame.get("text") or "")
+                request_id = message.request_id
+                if message.type == "pong":
+                    continue
+                if message.type == "ping":
+                    await manager.send_message(websocket, WebSocketMessage(type="pong"))
+                    continue
+                if message.type != "request":
+                    raise ValueError
+                current = await get_current_user(credentials, key)
+                if current["user_id"] != owner:
+                    raise HTTPException(status_code=401)
+                request = ProcessRequest.model_validate(
+                    {"user_id": owner, "conversation_id": conversation_id, **message.data},
+                )
+                if conversation_id is not None and request.conversation_id != conversation_id:
+                    raise HTTPException(status_code=403)
+            except ValueError:
+                reply = WebSocketMessage(type="error", data={"error": "Invalid request"})
+            except HTTPException as exc:
+                if exc.status_code == 401:
+                    await websocket.close(code=1008)
+                    break
+                detail = "Rate limit exceeded" if exc.status_code == 429 else "Access denied"
+                reply = WebSocketMessage(type="error", data={"error": detail})
+            else:
+                metadata = manager.connection_metadata[websocket]
+                metadata["processing"] = True
+                try:
+                    result = await process(request, owner)
+                    reply = WebSocketMessage(type="response", data=result.model_dump(mode="json"))
+                except HTTPException:
+                    reply = WebSocketMessage(type="error", data={"error": "Access denied"})
+                except Exception:
+                    logger.error("websocket_processing_failed")
+                    reply = WebSocketMessage(type="error", data={"error": "Processing failed"})
+                finally:
+                    metadata["processing"] = False
+                    metadata["last_heartbeat"] = time.time()
+            reply.request_id = request_id
+            await manager.send_message(websocket, reply)
+    except TimeoutError:
+        await websocket.close(code=1001)
+    except WebSocketDisconnect:
+        pass
     finally:
-        # Disconnect
         await manager.disconnect(websocket)
