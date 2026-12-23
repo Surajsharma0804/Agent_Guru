@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from contextlib import closing
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -442,13 +443,17 @@ async def check_audit_log() -> ComponentHealth:
         key = await asyncio.to_thread(signing_key_at, key_path)
     except Exception as exc:
         return _fail("audit_log", f"the signing key cannot be read ({type(exc).__name__}): earlier entries cannot be verified")
-    log = AuditLogger(str(path), signing_key=key)
-    ok, broken_at = await asyncio.to_thread(log.verify_chain)
-    if not ok:
-        return _fail("audit_log", f"entry {broken_at} was changed, or an entry before it was removed or moved")
-    with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
-    return _ok("audit_log", f"{count} entries, signatures and chain intact")
+
+    def inspect_log() -> ComponentHealth:
+        with closing(AuditLogger(str(path), signing_key=key)) as log:
+            ok, broken_at = log.verify_chain()
+        if not ok:
+            return _fail("audit_log", f"entry {broken_at} was changed, or an entry before it was removed or moved")
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        return _ok("audit_log", f"{count} entries, signatures and chain intact")
+
+    return await asyncio.to_thread(inspect_log)
 
 
 async def check_settings() -> ComponentHealth:

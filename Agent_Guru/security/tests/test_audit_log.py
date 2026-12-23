@@ -10,10 +10,12 @@ logger before.
 
 from __future__ import annotations
 
+import gc
 import json
 import sqlite3
 import sys
 import threading
+from contextlib import closing
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -34,6 +36,29 @@ def _log(logger, n=3, start=0):
         logger.log_event(EventType.POLICY_ALLOWED, "guru_pipeline", f"intent:{i}", "success", {"turn": i})
 
 
+@pytest.mark.parametrize("explicit", [True, False])
+def test_finished_logger_releases_connection_and_keeps_entries(tmp_path, key, explicit):
+    path = tmp_path / "audit.db"
+    log = AuditLogger(str(path), signing_key=key)
+    _log(log)
+    connection = log._conn
+    if explicit:
+        log.close()
+        log.close()
+    else:
+        del log
+        gc.collect()
+    with pytest.raises(sqlite3.ProgrammingError):
+        connection.execute("SELECT 1")
+    moved = path.rename(tmp_path / "archived.db")
+    reopened = AuditLogger(str(moved), signing_key=key)
+    try:
+        assert reopened.verify_chain() == (True, None)
+        assert len(reopened.query_logs(LogQuery())) == 3
+    finally:
+        reopened.close()
+
+
 def test_entries_written_by_one_run_verify_in_the_next(tmp_path, key):
     path = str(tmp_path / "audit.db")
     _log(AuditLogger(path, signing_key=key))
@@ -50,7 +75,7 @@ def test_an_edited_entry_is_found(tmp_path, key):
     log = AuditLogger(path, signing_key=key)
     _log(log)
     victim = log.query_logs(LogQuery())[1]
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("UPDATE audit_logs SET outcome = 'failure' WHERE entry_id = ?", (victim.entry_id,))
     assert log.verify_chain() == (False, victim.entry_id)  # nosec B101
     assert [e.tampered for e in log.query_logs(LogQuery())] == [False, True, False]  # nosec B101
@@ -61,7 +86,7 @@ def test_a_deleted_entry_is_found_although_every_signature_is_valid(tmp_path, ke
     log = AuditLogger(path, signing_key=key)
     _log(log, n=4)
     entries = log.query_logs(LogQuery())
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("DELETE FROM audit_logs WHERE entry_id = ?", (entries[1].entry_id,))
     assert not any(e.tampered for e in log.query_logs(LogQuery()))  # nosec B101  signatures cannot see it
     assert log.verify_chain() == (False, entries[2].entry_id)  # nosec B101
@@ -72,7 +97,7 @@ def test_a_reordered_entry_is_found(tmp_path, key):
     log = AuditLogger(path, signing_key=key)
     _log(log)
     first = log.query_logs(LogQuery())[0]
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         row = conn.execute("SELECT * FROM audit_logs WHERE entry_id = ?", (first.entry_id,)).fetchone()
         conn.execute("DELETE FROM audit_logs WHERE entry_id = ?", (first.entry_id,))
         conn.execute(f"INSERT INTO audit_logs VALUES ({','.join('?' * len(row))})", row)  # nosec B608
@@ -84,7 +109,7 @@ def test_entries_from_before_the_chain_still_verify_and_the_chain_continues(tmp_
     # A log written by the previous code: no hash columns, signed without one.
     path = str(tmp_path / "audit.db")
     signer = Ed25519PrivateKey.from_private_bytes(key)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("""CREATE TABLE audit_logs (entry_id TEXT PRIMARY KEY, timestamp TEXT NOT NULL,
             event_type TEXT NOT NULL, actor_id TEXT, target_id TEXT, outcome TEXT NOT NULL,
             details TEXT NOT NULL, signature BLOB NOT NULL)""")
@@ -224,7 +249,7 @@ async def test_doctor_reports_a_broken_audit_log(tmp_path, monkeypatch):
     _log(log)
     assert (await doctor.check_audit_log()).status is HealthStatus.HEALTHY  # nosec B101
     victim = log.query_logs(LogQuery())[0]
-    with sqlite3.connect(str(tmp_path / "audit.db")) as conn:
+    with closing(sqlite3.connect(str(tmp_path / "audit.db"))) as conn, conn:
         conn.execute("UPDATE audit_logs SET target_id = 'forged' WHERE entry_id = ?", (victim.entry_id,))
     result = await doctor.check_audit_log()
     assert result.status is HealthStatus.UNHEALTHY and victim.entry_id in result.message  # nosec B101

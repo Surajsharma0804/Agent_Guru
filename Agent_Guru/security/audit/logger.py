@@ -24,6 +24,7 @@ import sqlite3
 import sys
 import threading
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -166,6 +167,9 @@ class AuditLogger:
         signing_key: bytes | None = None,
     ) -> None:
         self._conn = sqlite3.connect(storage_path, check_same_thread=False)
+        # Legacy callers drop the logger without closing it. Keep only the
+        # connection in the callback so it cannot keep the logger alive.
+        self._close_connection = weakref.finalize(self, self._conn.close)
         self._conn.row_factory = sqlite3.Row
         # check_same_thread=False only disables sqlite3's own cross-thread
         # check, it doesn't make the connection itself safe for concurrent
@@ -218,6 +222,11 @@ class AuditLogger:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def close(self) -> None:
+        """Release the database after any active operation finishes."""
+        with self._lock:
+            self._close_connection()
 
     def log_event(
         self,
