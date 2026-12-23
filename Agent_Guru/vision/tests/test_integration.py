@@ -127,6 +127,16 @@ class TestTrainingPipelineIntegration:
         assert onnx_path.exists()  # nosec B101
         assert onnx_path.stat().st_size > 0  # nosec B101
 
+        import onnx
+
+        model = onnx.load(onnx_path, load_external_data=False)
+        versions = {item.domain: item.version for item in model.opset_import}
+        if versions.get("") != 11:
+            pytest.fail(f"Expected the default ONNX opset 11, got {versions}")
+        for tensor in (model.graph.input[0], model.graph.output[0]):
+            if not tensor.type.tensor_type.shape.dim[0].dim_param:
+                pytest.fail(f"Batch size was fixed for {tensor.name}")
+
 
 # ---------------------------------------------------------------------------
 # 28.2 Recognition pipeline end-to-end

@@ -72,8 +72,12 @@ def export_to_onnx(
 
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
-    dummy_input = torch.zeros(1, 3, 112, 112, dtype=torch.float32)
+    # A batch of one can be specialized as a constant during graph capture.
+    dummy_input = torch.zeros(2, 3, 112, 112, dtype=torch.float32)
 
+    # Dynamo can leave an opset 18 graph on disk after a failed conversion
+    # to an older opset. Export those versions directly instead.
+    use_dynamo = opset_version >= 18
     torch.onnx.export(
         backbone,
         dummy_input,
@@ -81,8 +85,11 @@ def export_to_onnx(
         opset_version=opset_version,
         input_names=["input"],
         output_names=["embedding"],
-        dynamic_axes={"input": {0: "batch_size"}, "embedding": {0: "batch_size"}},
-        do_constant_folding=True,
+        dynamo=use_dynamo,
+        dynamic_shapes=({0: torch.export.Dim("batch_size", min=1)},) if use_dynamo else None,
+        dynamic_axes=None if use_dynamo else {"input": {0: "batch_size"}, "embedding": {0: "batch_size"}},
+        # Torch's progress symbols cannot be encoded on legacy Windows consoles.
+        verbose=False,
     )
 
     logger.info(

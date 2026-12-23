@@ -67,7 +67,7 @@ def _export_tiny(checkpoint_path: str, onnx_path: str) -> None:
     model = _TinyBackbone()
     model.load_state_dict(checkpoint["backbone_state_dict"])
     model.eval()
-    dummy = torch.zeros(1, 3, 112, 112)
+    dummy = torch.zeros(2, 3, 112, 112)
     torch.onnx.export(
         model,
         dummy,
@@ -75,8 +75,7 @@ def _export_tiny(checkpoint_path: str, onnx_path: str) -> None:
         opset_version=11,
         input_names=["input"],
         output_names=["embedding"],
-        dynamic_axes={"input": {0: "batch"}, "embedding": {0: "batch"}},
-        do_constant_folding=True,
+        dynamic_shapes=({0: torch.export.Dim("batch", min=1)},),
     )
 
 
