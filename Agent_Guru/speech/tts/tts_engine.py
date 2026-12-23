@@ -773,6 +773,14 @@ class CoquiTTSEngine:
             msg = f"volume must be in [{self.MIN_VOLUME}, {self.MAX_VOLUME}], got {volume}"
             raise TTSError(msg)
 
+    def _handle_kokoro_failure(self) -> None:
+        # A loaded voice can reject one phrase and still speak the next.
+        if self._kokoro._loaded:
+            logger.warning("Kokoro synthesis failed, using pyttsx3 for this reply")
+        else:
+            self._use_kokoro = False
+            logger.warning("Kokoro could not load, switching to pyttsx3")
+
     # ------------------------------------------------------------------
     # Public API (backward-compatible with old CoquiTTSEngine)
     # ------------------------------------------------------------------
@@ -829,9 +837,8 @@ class CoquiTTSEngine:
                     volume,
                     lang,
                 )
-            except TTSError as exc:
-                logger.warning("Kokoro failed, falling back to pyttsx3: %s", exc)
-                self._use_kokoro = False
+            except TTSError:
+                self._handle_kokoro_failure()
         # pyttsx3 fallback
         if not self._pyttsx3_ready:
             self._pyttsx3_ready = self._pyttsx3.initialize()
@@ -866,9 +873,8 @@ class CoquiTTSEngine:
                     volume,
                     lang,
                 )
-            except TTSError as exc:
-                logger.warning("Kokoro failed, falling back to pyttsx3: %s", exc)
-                self._use_kokoro = False
+            except TTSError:
+                self._handle_kokoro_failure()
         # pyttsx3 fallback → convert WAV bytes to array
         if not self._pyttsx3_ready:
             self._pyttsx3_ready = self._pyttsx3.initialize()

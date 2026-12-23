@@ -23,6 +23,35 @@ from Agent_Guru.speech.tts import tts_engine
 from Agent_Guru.speech.tts.tts_engine import _Pyttsx3Engine
 
 
+@pytest.mark.parametrize("method", ["synthesize", "synthesize_to_array"])
+@pytest.mark.parametrize("loaded", [True, False])
+def test_one_rejected_phrase_does_not_retire_a_loaded_voice(monkeypatch, method, loaded):
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from Agent_Guru.speech import cloud_speech
+
+    monkeypatch.setattr(cloud_speech, "synthesize", lambda *args: None)
+    engine = tts_engine.TTSEngine()
+    engine._kokoro._loaded = loaded
+    fallback = tts_engine._array_to_wav(np.full(100, 0.25), 16000)
+    preferred = tts_engine._array_to_wav(np.full(200, 0.5), 24000)
+    result = preferred if method == "synthesize" else tts_engine._wav_to_array(preferred)
+    primary = Mock(side_effect=[tts_engine.TTSError("synthesis failed"), result])
+    monkeypatch.setattr(engine._kokoro, method, primary)
+    monkeypatch.setattr(engine._pyttsx3, "initialize", lambda: True)
+    monkeypatch.setattr(engine._pyttsx3, "synthesize", lambda *args: fallback)
+
+    def sample_rate(text):
+        audio = getattr(engine, method)(text)
+        return (tts_engine._wav_to_array(audio) if method == "synthesize" else audio)[1]
+
+    assert sample_rate("First phrase") == 16000
+    assert sample_rate("Next phrase") == (24000 if loaded else 16000)
+    assert primary.call_count == (2 if loaded else 1)
+
+
 def test_filler_startup_uses_bounded_voice_and_rejects_silence(monkeypatch):
     import numpy as np
 
