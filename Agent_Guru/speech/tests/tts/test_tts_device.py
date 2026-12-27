@@ -13,12 +13,10 @@ from __future__ import annotations
 import logging
 import sys
 import types
-from typing import TYPE_CHECKING
+
+import pytest
 
 from Agent_Guru.speech.tts import tts_engine
-
-if TYPE_CHECKING:
-    import pytest
 
 
 class FakeSession:
@@ -34,8 +32,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, tmp_path, available: list[str]) ->
     seen: dict = {"preloaded": 0, "session": None, "constructed_directly": False}
     ort = types.ModuleType("onnxruntime")
     ort.get_available_providers = lambda: list(available)
+    ort.SessionOptions = lambda: types.SimpleNamespace(enable_mem_pattern=True, intra_op_num_threads=0)
 
-    def inference_session(path, providers):
+    def inference_session(path, providers, sess_options=None):
+        seen["memory_pattern"] = (sess_options or ort.SessionOptions()).enable_mem_pattern
+        seen["threads"] = (sess_options or ort.SessionOptions()).intra_op_num_threads
         seen["session"] = FakeSession(path, providers, available)
         return seen["session"]
 
@@ -93,6 +94,8 @@ def test_gpu_requested_and_available_runs_on_cuda(monkeypatch, tmp_path):
     engine = _load(use_gpu=True)
 
     assert seen["session"].requested[0] == "CUDAExecutionProvider"
+    assert seen["memory_pattern"] is True
+    assert seen["threads"] == 0
     assert seen["preloaded"] == 1
     assert engine.device == "cuda"
 
@@ -104,6 +107,7 @@ def test_gpu_requested_on_a_cpu_only_build_says_so_and_uses_the_cpu(monkeypatch,
         engine = _load(use_gpu=True)
 
     assert seen["session"].requested == ["CPUExecutionProvider"]
+    assert seen["memory_pattern"] is False
     assert engine.device == "cpu"
     assert "CPU-only" in caplog.text
 
@@ -115,8 +119,22 @@ def test_gpu_not_requested_stays_on_the_cpu_even_with_a_gpu_build(monkeypatch, t
     engine = _load(use_gpu=False)
 
     assert seen["session"].requested == ["CPUExecutionProvider"]
+    assert seen["memory_pattern"] is False
     assert seen["preloaded"] == 0
     assert engine.device == "cpu"
+
+
+@pytest.mark.parametrize(("platform", "cpus", "threads"), [
+    ("win32", 12, 4), ("win32", 4, 0), ("win32", None, 0), ("linux", 12, 0),
+])
+def test_cpu_session_thread_budget(monkeypatch, tmp_path, platform, cpus, threads):
+    seen = _install(monkeypatch, tmp_path, CPU_ONLY)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(tts_engine.os, "cpu_count", lambda: cpus)
+
+    _load(use_gpu=False)
+
+    assert seen["threads"] == threads
 
 
 def test_the_model_is_not_loaded_through_the_provider_guessing_constructor(monkeypatch, tmp_path):

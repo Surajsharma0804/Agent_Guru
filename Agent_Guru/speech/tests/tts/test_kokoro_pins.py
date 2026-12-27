@@ -35,7 +35,7 @@ def cache(tmp_path, monkeypatch):
     loaded: list[str] = []
 
     class Session:
-        def __init__(self, path, providers=None):
+        def __init__(self, path, providers=None, sess_options=None):
             loaded.append(path)
 
         def get_providers(self):

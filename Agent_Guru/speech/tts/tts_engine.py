@@ -413,7 +413,16 @@ class KokoroTTSEngine:
         # be installed, so use_gpu=False did not mean CPU either.
         import onnxruntime as ort
 
-        session = ort.InferenceSession(str(_MODEL_PATH), providers=self._providers(ort))
+        providers = self._providers(ort)
+        options = ort.SessionOptions()
+        if providers == ["CPUExecutionProvider"]:
+            # Varying phrase lengths make cached allocation patterns retain memory.
+            options.enable_mem_pattern = False
+            # Short voice chunks slowed down with a worker per physical core
+            # on Windows. Leave smaller machines and other providers alone.
+            if sys.platform == "win32" and (os.cpu_count() or 0) >= 8:
+                options.intra_op_num_threads = 4
+        session = ort.InferenceSession(str(_MODEL_PATH), sess_options=options, providers=providers)
         self._kokoro = Kokoro.from_session(session, str(_VOICES_PATH))
         self.device = "cuda" if session.get_providers()[0] == "CUDAExecutionProvider" else "cpu"
         self._loaded = True
