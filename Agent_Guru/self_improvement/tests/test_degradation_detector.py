@@ -5,6 +5,8 @@ Validates performance degradation detection functionality.
 """
 
 import gc
+import subprocess  # nosec B404
+import sys
 import tempfile
 from pathlib import Path
 
@@ -18,6 +20,18 @@ from Agent_Guru.self_improvement.degradation_detector import (
     DegradationMetric,
 )
 from Agent_Guru.self_improvement.performance_tracker import PerformanceTracker
+
+
+def test_loading_prompt_guidance_does_not_import_statistics(tmp_path):
+    """A warm pytest interpreter already has the detector's dependencies."""
+    subprocess.run(  # nosec B603
+        [sys.executable, "-I", "-B", "-c",
+         "import sys; sys.path.insert(0, sys.argv[1]); "
+         "from Agent_Guru.self_improvement.prompt_tuning import current_guidance; "
+         "assert callable(current_guidance) and 'scipy.stats' not in sys.modules",
+         str(Path(__file__).resolve().parents[3])],
+        check=True, cwd=tmp_path, timeout=30,
+    )
 
 
 @pytest.fixture

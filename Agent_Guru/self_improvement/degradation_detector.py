@@ -27,7 +27,6 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from scipy import stats
 
 if TYPE_CHECKING:
     from Agent_Guru.self_improvement.connection_pool import ConnectionPool
@@ -396,7 +395,9 @@ class DegradationDetector:
 
         Uses t-test to determine if degradation is statistically significant.
         """
-        # T-test on success rates
+        # Loading prompt guidance also imports this module on the first reply.
+        from scipy import stats
+
         t_statistic, p_value = stats.ttest_ind(recent.success_values, historical.success_values)
 
         # Calculate effect size (Cohen's d)
