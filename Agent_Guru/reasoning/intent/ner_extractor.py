@@ -31,23 +31,18 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from Agent_Guru.reasoning.models.intent import Entity, EntityType
 
 _logger = logging.getLogger(__name__)
 
-# Try to import spaCy with GPU support
-try:
+if TYPE_CHECKING:
     import spacy
-    from spacy.tokens import Doc
 
-    SPACY_AVAILABLE = True
-except ImportError:
-    SPACY_AVAILABLE = False
-    spacy: Any = None  # type: ignore[assignment]
-    Doc: Any = None  # type: ignore[assignment, misc]
+SPACY_AVAILABLE = find_spec("spacy") is not None
 
 
 @dataclass
@@ -153,7 +148,8 @@ class NEREntityExtractor:
                 msg,
             )
 
-        # Load model
+        import spacy
+
         self.nlp = spacy.load(str(model_path))
 
         # Configure GPU if requested

@@ -49,6 +49,9 @@ import re
 import time
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
@@ -65,21 +68,10 @@ from Agent_Guru.reasoning.models.memory import Memory, MemoryType
 # Set up logger for audit logging
 logger = logging.getLogger(__name__)
 
-# Try to import LLM clients
-try:
-    import openai
-
-    OPENAI_AVAILABLE = True
-except ImportError:
-    OPENAI_AVAILABLE = False
-    openai: Any = None  # type: ignore[assignment]
-try:
-    import anthropic
-
-    ANTHROPIC_AVAILABLE = True
-except ImportError:
-    ANTHROPIC_AVAILABLE = False
-    anthropic: Any = None  # type: ignore[assignment]
+OPENAI_AVAILABLE = find_spec("openai") is not None
+ANTHROPIC_AVAILABLE = find_spec("anthropic") is not None
+openai: ModuleType | None = None
+anthropic: ModuleType | None = None
 
 
 class LLMSynthesisResponse(BaseModel):
@@ -1510,6 +1502,7 @@ class KnowledgeSynthesizer:
             RuntimeError: If LLM client not available
 
         """
+        global openai, anthropic
         if self.llm_provider == "openai":
             if not OPENAI_AVAILABLE:
                 msg = "OpenAI client not available. Install with: pip install openai"
@@ -1517,6 +1510,8 @@ class KnowledgeSynthesizer:
             # The SDK's defaults are a 600 s read timeout and 2 retries; the
             # synthesis loop allows llm_timeout_ms per attempt and does its own
             # retrying, and a request the loop has given up on must end too.
+            if openai is None:
+                openai = import_module("openai")
             self.llm_client = openai.OpenAI(
                 api_key=self.llm_api_key,
                 timeout=self.llm_timeout_ms / 1000.0,
@@ -1528,6 +1523,8 @@ class KnowledgeSynthesizer:
                 raise RuntimeError(
                     msg,
                 )
+            if anthropic is None:
+                anthropic = import_module("anthropic")
             self.llm_client = anthropic.Anthropic(
                 api_key=self.llm_api_key,
                 timeout=self.llm_timeout_ms / 1000.0,

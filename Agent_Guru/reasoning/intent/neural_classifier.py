@@ -37,13 +37,15 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from transformers import DebertaV2Tokenizer
 
 _logger = logging.getLogger(__name__)
 
 import numpy as np  # noqa: E402
 import yaml  # noqa: E402
-from transformers import DebertaV2Tokenizer  # noqa: E402
 
 # Try to import ONNX Runtime with GPU support
 try:
@@ -183,7 +185,8 @@ class NeuralIntentClassifier:
             msg = f"Label mappings not found at: {label_mappings_path}"
             raise FileNotFoundError(msg)
 
-        # Load tokenizer (DeBERTa-v3)
+        from transformers import DebertaV2Tokenizer
+
         self.tokenizer = DebertaV2Tokenizer.from_pretrained(str(tokenizer_path))  # nosec B615
 
         # Load label mappings

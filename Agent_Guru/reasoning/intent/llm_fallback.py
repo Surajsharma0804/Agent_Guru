@@ -36,6 +36,9 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -51,27 +54,11 @@ from Agent_Guru.reasoning.models.intent import Entity
 
 logger = logging.getLogger(__name__)
 
-# Try to import LLM clients
-try:
-    from types import ModuleType
-
-    import openai
-
-    openai_module: ModuleType | None = openai
-    OPENAI_AVAILABLE = True
-except ImportError:
-    OPENAI_AVAILABLE = False
-    openai_module = None
-try:
-    from types import ModuleType
-
-    import anthropic
-
-    anthropic_module: ModuleType | None = anthropic
-    ANTHROPIC_AVAILABLE = True
-except ImportError:
-    ANTHROPIC_AVAILABLE = False
-    anthropic_module = None
+# Local turns should not pay for either cloud SDK at startup.
+OPENAI_AVAILABLE = find_spec("openai") is not None
+ANTHROPIC_AVAILABLE = find_spec("anthropic") is not None
+openai: ModuleType | None = None
+anthropic: ModuleType | None = None
 
 
 
@@ -307,6 +294,7 @@ Classify the following input:"""
 
     def _initialize_client(self) -> None:
         """Initialize LLM client based on provider."""
+        global openai, anthropic
         if self.config.provider == "ollama":
             # Ollama doesn't need a client object, we use requests directly
             self.client = None
@@ -317,6 +305,8 @@ Classify the following input:"""
         # of classify()'s own retries could leave another. The SDK now stops
         # when classify() does, and classify() alone decides about retries.
         elif self.config.provider == "openai":
+            if openai is None:
+                openai = import_module("openai")
             self.client = openai.OpenAI(
                 api_key=self.config.api_key,
                 base_url=self.config.base_url,
@@ -324,6 +314,8 @@ Classify the following input:"""
                 max_retries=0,
             )
         elif self.config.provider == "anthropic":
+            if anthropic is None:
+                anthropic = import_module("anthropic")
             self.client = anthropic.Anthropic(
                 api_key=self.config.api_key,
                 timeout=self.config.timeout_ms / 1000.0,

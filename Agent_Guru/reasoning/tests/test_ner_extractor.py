@@ -205,8 +205,8 @@ class TestModelLoading:
             extractor.load_model()
 
     @pytest.mark.skipif(not SPACY_AVAILABLE, reason="spaCy not available")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.load")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.prefer_gpu")
+    @patch("spacy.load")
+    @patch("spacy.prefer_gpu")
     def test_load_model_success_with_gpu(
         self, mock_prefer_gpu, mock_spacy_load, temp_model_dir, mock_spacy_model
     ):
@@ -231,8 +231,8 @@ class TestModelLoading:
         assert extractor._gpu_active is True  # nosec B101
 
     @pytest.mark.skipif(not SPACY_AVAILABLE, reason="spaCy not available")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.load")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.prefer_gpu")
+    @patch("spacy.load")
+    @patch("spacy.prefer_gpu")
     def test_load_model_gpu_fallback(
         self, mock_prefer_gpu, mock_spacy_load, temp_model_dir, mock_spacy_model
     ):
@@ -274,8 +274,8 @@ class TestEntityExtraction:
             extractor.extract("set timer for 5 minutes")
 
     @pytest.mark.skipif(not SPACY_AVAILABLE, reason="spaCy not available")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.load")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.prefer_gpu")
+    @patch("spacy.load")
+    @patch("spacy.prefer_gpu")
     def test_extract_success(
         self, mock_prefer_gpu, mock_spacy_load, temp_model_dir, mock_spacy_entity
     ):
@@ -309,7 +309,7 @@ class TestEntityExtraction:
         assert isinstance(result.used_gpu, bool)  # nosec B101
 
     @pytest.mark.skipif(not SPACY_AVAILABLE, reason="spaCy not available")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.load")
+    @patch("spacy.load")
     def test_extract_respects_max_entities(self, mock_spacy_load, temp_model_dir):
         """Test extraction respects max entities limit."""
         # Create many mock entities
@@ -616,7 +616,7 @@ class TestNERExtractorIntegration:
     """Integration tests for NER extractor."""
 
     @pytest.mark.skipif(not SPACY_AVAILABLE, reason="spaCy not available")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.load")
+    @patch("spacy.load")
     def test_end_to_end_extraction(self, mock_spacy_load, temp_model_dir):
         """Test end-to-end extraction workflow."""
         # Setup mock
@@ -670,7 +670,7 @@ class TestNERExtractorPerformance:
     """Performance tests for NER extractor."""
 
     @pytest.mark.skipif(not SPACY_AVAILABLE, reason="spaCy not available")
-    @patch("Agent_Guru.reasoning.intent.ner_extractor.spacy.load")
+    @patch("spacy.load")
     def test_latency_target(self, mock_spacy_load, temp_model_dir):
         """Test that latency meets <100ms target with GPU."""
         # Setup mock

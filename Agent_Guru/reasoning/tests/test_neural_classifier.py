@@ -295,7 +295,7 @@ class TestModelLoading:
 
     @pytest.mark.skipif(not ONNX_AVAILABLE, reason="ONNX Runtime not available")
     @patch("Agent_Guru.reasoning.intent.neural_classifier.ort.InferenceSession")
-    @patch("Agent_Guru.reasoning.intent.neural_classifier.DebertaV2Tokenizer")
+    @patch("transformers.DebertaV2Tokenizer")
     def test_load_model_success(
         self,
         mock_tokenizer_class,
@@ -403,7 +403,7 @@ class TestClassification:
 
     @pytest.mark.skipif(not ONNX_AVAILABLE, reason="ONNX Runtime not available")
     @patch("Agent_Guru.reasoning.intent.neural_classifier.ort.InferenceSession")
-    @patch("Agent_Guru.reasoning.intent.neural_classifier.DebertaV2Tokenizer")
+    @patch("transformers.DebertaV2Tokenizer")
     def test_classify_sync_success(
         self,
         mock_tokenizer_class,
@@ -438,7 +438,7 @@ class TestClassification:
 
     @pytest.mark.skipif(not ONNX_AVAILABLE, reason="ONNX Runtime not available")
     @patch("Agent_Guru.reasoning.intent.neural_classifier.ort.InferenceSession")
-    @patch("Agent_Guru.reasoning.intent.neural_classifier.DebertaV2Tokenizer")
+    @patch("transformers.DebertaV2Tokenizer")
     @pytest.mark.asyncio
     async def test_classify_async_success(
         self,
@@ -529,7 +529,7 @@ class TestMetrics:
 
     @pytest.mark.skipif(not ONNX_AVAILABLE, reason="ONNX Runtime not available")
     @patch("Agent_Guru.reasoning.intent.neural_classifier.ort.InferenceSession")
-    @patch("Agent_Guru.reasoning.intent.neural_classifier.DebertaV2Tokenizer")
+    @patch("transformers.DebertaV2Tokenizer")
     def test_get_metrics_after_inferences(
         self,
         mock_tokenizer_class,
@@ -719,7 +719,7 @@ class TestNeuralClassifierIntegration:
 
     @pytest.mark.skipif(not ONNX_AVAILABLE, reason="ONNX Runtime not available")
     @patch("Agent_Guru.reasoning.intent.neural_classifier.ort.InferenceSession")
-    @patch("Agent_Guru.reasoning.intent.neural_classifier.DebertaV2Tokenizer")
+    @patch("transformers.DebertaV2Tokenizer")
     def test_end_to_end_classification(
         self,
         mock_tokenizer_class,
@@ -790,7 +790,7 @@ class TestNeuralClassifierPerformance:
 
     @pytest.mark.skipif(not ONNX_AVAILABLE, reason="ONNX Runtime not available")
     @patch("Agent_Guru.reasoning.intent.neural_classifier.ort.InferenceSession")
-    @patch("Agent_Guru.reasoning.intent.neural_classifier.DebertaV2Tokenizer")
+    @patch("transformers.DebertaV2Tokenizer")
     def test_latency_target(
         self,
         mock_tokenizer_class,
