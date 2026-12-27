@@ -747,6 +747,7 @@ class WakeWordManager:
         # detector started turns on room talk and the TV. Kept in memory
         # only: every start begins listening, and says how to mute.
         self._muted: bool = False
+        self._command_level = (0.0, 0)
 
         logger.info("WakeWordManager created - platform=%s", self._config.platform)
 
@@ -1160,13 +1161,24 @@ class WakeWordManager:
             return b""
 
         capture = self._audio_capture
+        generation = self._wake_generation
         captured: list[np.ndarray] = []
         for _ in range(chunks):
             chunk = await self._device_call(capture, "capture", seconds)
+            if self._muted or generation != self._wake_generation:
+                return b""
             captured.append(chunk)
 
         combined = np.concatenate(captured).astype(np.float32)
+        peak = float(np.max(np.abs(combined), initial=0.0))
+        self._command_level = time.monotonic(), int(min(8, peak * 24)) if np.isfinite(peak) else 0
         return combined.tobytes()
+
+    @property
+    def command_level(self) -> int:
+        """Show only recent command audio, never the background wake stream."""
+        at, level = self._command_level
+        return level if not self._muted and time.monotonic() - at < 0.4 else 0
 
     @property
     def power_mode(self) -> PowerMode:
@@ -1214,6 +1226,7 @@ class WakeWordManager:
         """
         if muted != self._muted:
             self._muted = muted
+            self._command_level = (0.0, 0)
             self._wake_generation += 1
             self._wake_context = np.empty(0, dtype=np.float32)
             logger.warning("Microphone %s by the owner", "muted" if muted else "unmuted")

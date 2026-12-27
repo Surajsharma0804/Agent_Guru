@@ -49,6 +49,16 @@ def _quoted_questions(prompt: str) -> set[str]:
 
 
 @pytest.mark.parametrize("personality", ["guru", "maya"])
+def test_simple_facts_do_not_require_a_reaction_or_extra_sentences(personality):
+    prompt = build_companion_prompt(personality).lower()
+    assert "2-4 sentences" not in prompt
+    assert "react, then answer" not in prompt
+    assert "react emotionally first" not in prompt
+    assert "one short sentence" in prompt
+    assert "explanations" in prompt
+
+
+@pytest.mark.parametrize("personality", ["guru", "maya"])
 @pytest.mark.parametrize("code_mixing", ["hinglish", ""])
 def test_only_justified_questions_are_quoted_as_examples(personality, code_mixing):
     prompt = build_companion_prompt(

@@ -3,14 +3,13 @@
 IntegrationOrchestrator - wires all Agent Guru subsystems into a single unified
 pipeline and manages concurrent async startup.
 
-End-to-end pipeline (stages numbered as in PipelineResult.stages_completed):
+Pipeline in execution order, retaining the original stage numbers:
   1. STT          - speech_engine.transcribe(audio)
-  2. Memory       - memory.retrieve(transcript)
-  3. (removed)    - the ReasoningEngine used to run here; see run_pipeline()
-  4. LLM          - llm_runtime.infer(transcript, memory_context)
-  5. Intent       - extracted from LLM response
+  5. Intent       - classify the transcript
   6. Policy check - policy.evaluate(intent)
   7. Action       - agent_orchestrator.execute(intent)  [only if policy allows]
+  2. Memory       - recall context only for a model answer
+  4. LLM          - generate the answer if still needed
   8. TTS          - speech_engine.synthesize(response, personality)
 
 Concurrent startup: asyncio.gather() initialises all subsystems in parallel so
@@ -118,6 +117,9 @@ class WakeWordEvent:
     #: empty or barely understood, is then ended in silence instead of answered
     #: (see _run_turn and QUIET_*).
     quiet_if_unsure: bool = False
+    # A workspace submission belongs to the question visible when it was sent.
+    # Zero means none was pending. Other callers leave the check unset.
+    expected_question: int | None = None
 
 
 #: True while a typed turn runs. Set per task, so a voice turn running at the
@@ -789,6 +791,7 @@ class IntegrationOrchestrator:
         # The listening microphone (WakeWordManager), set by main.py, so the
         # local API can mute it; None where nothing listens (tests, typed only).
         self.microphone: Any = None
+        self.playback_meter: Any = None
 
         # Wiring confirmed
         self.is_wired: bool = True
@@ -840,6 +843,7 @@ class IntegrationOrchestrator:
         # real tone instruction instead of throwing that computation away.
         self._last_adapted_response: Any = None
         self._last_emotion_hint: str = "neutral"
+        self._support_turn = False
 
         # Conversation history - last 12 exchanges (24 messages) for continuity.
         # Without this, the LLM has no memory of what was said 10 seconds ago.
@@ -1164,17 +1168,7 @@ class IntegrationOrchestrator:
     # ------------------------------------------------------------------
 
     async def run_pipeline(self, wake_event: WakeWordEvent) -> PipelineResult:
-        """Execute the 8-stage voice pipeline for a wake word event.
-
-        Stages:
-          1. STT
-          2. Memory context retrieval
-          3. Reasoning analysis
-          4. LLM inference (with memory + reasoning context)
-          5. Intent recognition
-          6. Policy check
-          7. Action execution (only if policy allows)
-          8. TTS synthesis
+        """Handle a voice or typed turn, resolving local actions before model inference.
 
         Args:
             wake_event: The detected wake word event with audio payload.
@@ -1189,7 +1183,7 @@ class IntegrationOrchestrator:
             return PipelineResult(source=source, reply=reply, llm_response=reply, error="starting")
         if self._turn_gate is None:
             self._turn_gate = asyncio.Lock()
-        if self._turn_gate.locked():
+        if self._turn_gate.locked() or self._turns_waiting:
             if self._turns_waiting >= TURN_QUEUE_LIMIT:
                 logger.warning("Turn from %s turned away: %d turns already waiting", source, self._turns_waiting)
                 return PipelineResult(source=source, llm_response=BUSY_REPLY, error="busy")
@@ -1198,9 +1192,21 @@ class IntegrationOrchestrator:
         self._turns_waiting += 1
         try:
             await self._turn_gate.acquire()
-        finally:
+        except asyncio.CancelledError:
             self._turns_waiting -= 1
+            self.events.publish("turn.queue_changed", waiting=self._turns_waiting)
+            raise
+        self._turns_waiting -= 1
         try:
+            # The HTTP check predates the queue wait. Recheck here, before a
+            # stale answer can become the next draft's text or confirmation.
+            if wake_event.expected_question is not None:
+                pending = [q["turn"] for q in self.pending_questions() if q["source"] == source]
+                expected = [wake_event.expected_question] if wake_event.expected_question else []
+                if pending != expected:
+                    self.events.publish("turn.queue_changed", waiting=self._turns_waiting)
+                    reply = "The question changed or expired. Check the conversation before replying."
+                    return PipelineResult(source=source, reply=reply, llm_response=reply, error="stale")
             self._turn_count += 1
             token = _TURN.set((source, self._turn_count))
             # Published around the whole turn, on every path. turn.finished comes
@@ -1210,7 +1216,14 @@ class IntegrationOrchestrator:
             # A typed turn's words are known now. Shown only at turn.finished,
             # the question stayed off the screen for as long as the model took
             # (42 s measured on this hardware).
-            self.events.publish("turn.started", source=source, turn_id=turn_id, heard=wake_event.text or "")
+            # Local answers bypass detection. They must not inherit the last model turn's tone.
+            self._last_emotion_hint = "neutral"
+            self._support_turn = False
+            self._last_adapted_response = None
+            self.events.publish(
+                "turn.started", source=source, turn_id=turn_id, heard=wake_event.text or "",
+                personality=self._resolve_personality(wake_event.wake_word).value,
+            )
             try:
                 return await self._run_gated_pipeline(wake_event, source)
             finally:
@@ -1277,6 +1290,7 @@ class IntegrationOrchestrator:
 
     async def run_text_turn(
         self, text: str, personality: Personality = Personality.GURU, source: str = "typed",
+        *, expected_question: int | None = None,
     ) -> PipelineResult:
         """One typed turn through the same stages as a spoken one, without speech in or out.
 
@@ -1286,7 +1300,9 @@ class IntegrationOrchestrator:
         policy, actions, tools, records.
         """
         wake_word = "Hey Maya" if personality == Personality.MAYA else "Hey Guru"
-        return await self.run_pipeline(WakeWordEvent(wake_word=wake_word, text=text, source=source))
+        return await self.run_pipeline(WakeWordEvent(
+            wake_word=wake_word, text=text, source=source, expected_question=expected_question,
+        ))
 
     async def _run_turn(
         self, wake_event: WakeWordEvent, result: PipelineResult, _wake_timestamp: float, _get_um: Any,
@@ -1344,13 +1360,11 @@ class IntegrationOrchestrator:
                 result.filler_wanted = True
                 result.filler_gate.set()
 
-            # Re-check personality from transcript
-            self._correct_personality_from_transcript(result)
-
             # Speaker verification (opt-in). A typed turn has no voice to
             # check; it comes from code running in this process, as the
             # owner's own (see run_text_turn).
             if wake_event.text is None:
+                self._correct_personality_from_transcript(result)
                 _pipeline_mode = self._verify_speaker(wake_event, result)
 
             # The answer to a question the previous turn asked about a
@@ -1394,22 +1408,6 @@ class IntegrationOrchestrator:
             if early_result is not None:
                 return early_result
 
-            # Stage 2: Memory context. Recall is an enhancement, never a
-            # precondition for answering, so a slow store degrades to "no
-            # context" rather than stalling the turn.
-            with _timed(result, "memory"):
-                try:
-                    result.memory_context = await asyncio.wait_for(
-                        self._stage_memory(result.transcript), timeout=MEMORY_TIMEOUT_S,
-                    )
-                except TimeoutError:
-                    logger.warning(
-                        "Memory stage exceeded %.1fs - answering without recalled context",
-                        MEMORY_TIMEOUT_S,
-                    )
-                    result.memory_context = None
-            result.stages_completed = 2
-
             # There is no stage 3. It ran ReasoningEngine.process() under a
             # 2 s timeout, and for a question that call classifies the intent
             # with the LLM and then writes a whole answer of its own: 4 to 5 s
@@ -1436,6 +1434,16 @@ class IntegrationOrchestrator:
                         INTENT_TIMEOUT_S,
                     )
                     result.intent = None
+            # The command parser can read "kill myself" as closing an app.
+            # Preserve deliberate message dictation, but keep a disclosure out
+            # of action dispatch, goal extraction and the tool loop.
+            from Agent_Guru.llm.companion_prompts import detect_crisis_language
+
+            self._support_turn = not (result.intent or "").startswith("communication:") and detect_crisis_language(
+                result.transcript,
+            )
+            if self._support_turn:
+                result.intent = "conversation"
             result.stages_completed = 5
 
             # Facts the owner states about themselves ("I live in Pune",
@@ -1450,7 +1458,7 @@ class IntegrationOrchestrator:
             # saying my name is Ravi" is dictation, not a fact about the owner.
             intent_type = (result.intent or "").split(":", 1)[0]
             fact_reply = None
-            if intent_type in {"", "conversation", "information"}:
+            if not self._support_turn and intent_type in {"", "conversation", "information"}:
                 with _timed(result, "user_facts"):
                     try:
                         fact_reply = await self._handle_user_memory(result.transcript or "", _pipeline_mode, intent_type)
@@ -1489,8 +1497,8 @@ class IntegrationOrchestrator:
             # which is worse than waiting. Individual tools are responsible for
             # bounding their own work (see reasoning/tools/system/_command.py,
             # which caps every subprocess it runs).
-            if fact_reply is not None:
-                pass  # acknowledged above; there is no action to authorize
+            if fact_reply is not None or self._support_turn:
+                pass  # No action to dispatch.
             elif result.policy_allowed:
                 with _timed(result, "action"):
                     outcome = await self._stage_action(
@@ -1515,7 +1523,21 @@ class IntegrationOrchestrator:
                 result.error = "llm_loading"
                 result.action_status = ActionStatus.FAILED
                 llm_done = True
-            if needs_llm and not result.action_result and not llm_done and self._mcp_servers:
+            # Keep the recall decision in the turn trace even when a local
+            # reply can skip the encoder entirely.
+            with _timed(result, "memory"):
+                if needs_llm and not result.action_result and not llm_done:
+                    try:
+                        result.memory_context = await asyncio.wait_for(
+                            self._stage_memory(result.transcript), timeout=MEMORY_TIMEOUT_S,
+                        )
+                    except TimeoutError:
+                        logger.warning(
+                            "Memory stage exceeded %.1fs - answering without recalled context",
+                            MEMORY_TIMEOUT_S,
+                        )
+                        result.memory_context = None
+            if needs_llm and not result.action_result and not llm_done and self._mcp_servers and not self._support_turn:
                 # Tools are offered only when the owner configured some; the
                 # answer is then written by the tool loop, spoken as it goes.
                 with _timed(result, "answer_tools"):
@@ -1685,6 +1707,7 @@ class IntegrationOrchestrator:
                 # each turn showed as one row stuck on "Working on it" and
                 # another row holding the answer.
                 "turn.finished", turn_id=turn.turn_id, source_turn=result.turn_id, heard=turn.heard, said=turn.said,
+                personality=result.personality.value,
                 intent=turn.intent, status=turn.action_status, seconds=round(turn_seconds, 2),
                 source=result.source, sources=list(getattr(result, "sources", []) or []),
             )
@@ -2693,6 +2716,22 @@ class IntegrationOrchestrator:
 
         return prompt
 
+    @property
+    def reply_expression(self) -> str:
+        """Express the reply's tone without labelling the person in the window."""
+        if self._support_turn:
+            return "gentle"
+        hint = self._last_emotion_hint
+        if hint in {"happy", "proud"}:
+            return "warm"
+        if hint in {"excited", "motivated"}:
+            return "bright"
+        if hint in {"sad", "fearful", "frustrated", "angry", "tired"}:
+            return "gentle"
+        if hint in {"curious", "confused"}:
+            return "focused"
+        return "neutral"
+
     def _detect_emotion(self, transcript: str) -> str:
         """Detect emotion from raw transcript. Returns emotion hint string."""
         try:
@@ -3032,8 +3071,8 @@ class IntegrationOrchestrator:
                 "SESSION START: This is the FIRST interaction of this session. "
                 "If the user is greeting you or just chatting, greet them warmly like a friend "
                 "you haven't talked to in a bit. If they asked something or want something done, "
-                "start your reply with the answer and do not open with a greeting; "
-                "a few friendly words after the answer are fine.",
+                "start your reply with the answer and do not open with a greeting. "
+                "For a simple fact, give just the answer with any necessary units.",
             )
         if not lines:
             return ""
@@ -3938,6 +3977,9 @@ class IntegrationOrchestrator:
             return None
 
         key, value = fact
+        # "I want to cry" describes the present moment, not a lasting goal.
+        if key == "current_goal" and re.match(r"cry\b", value, re.IGNORECASE):
+            return None
 
         memory = get_user_memory()
         if key == "__forget__":
@@ -4595,7 +4637,7 @@ class IntegrationOrchestrator:
         any sentence, so the user hears exactly what will go before it goes.
         Anything but a yes to the read-back cancels it.
         """
-        source, _ = _TURN.get()
+        source, turn = _TURN.get()
         draft = self._message_draft.get(source)
         if draft is None:
             return None
@@ -4618,6 +4660,7 @@ class IntegrationOrchestrator:
             if said.lower().strip(" .,!?") in _DRAFT_CANCEL:
                 del self._message_draft[source]
                 return ActionOutcome("Okay, I won't send anything.", ActionStatus.CANCELLED)
+            draft = dict(draft, turn=turn, expires=time.monotonic() + MESSAGE_DRAFT_TTL_S)
             if not draft["contact"]:
                 from Agent_Guru.platform.intent_recognizer import _RECIPIENT, _SEVERAL_RECIPIENTS
 
@@ -4625,12 +4668,12 @@ class IntegrationOrchestrator:
                 if not re.fullmatch(_RECIPIENT, contact) or _SEVERAL_RECIPIENTS.search(contact):
                     # The same test the message parser applies: one name,
                     # number or address, or the message could go astray.
-                    draft["expires"] = time.monotonic() + MESSAGE_DRAFT_TTL_S
+                    self._message_draft[source] = draft
                     return ActionOutcome("Sorry, who should I send it to? Say one name or number.", None)
                 draft["contact"] = contact
             else:
                 draft["message"] = said
-            draft["expires"] = time.monotonic() + MESSAGE_DRAFT_TTL_S
+            self._message_draft[source] = draft
             return ActionOutcome(self._message_draft_question(draft), None)
 
         del self._message_draft[source]
@@ -5127,7 +5170,8 @@ class IntegrationOrchestrator:
         """speech.started and speech.finished around the outermost speaking step."""
         self._speech_depth += 1
         if self._speech_depth == 1:
-            self.events.publish("speech.started")
+            turn = _MODEL_TURN.get()
+            self.events.publish("speech.started", **({"personality": turn.personality.value} if turn else {}))
         try:
             yield
         finally:
@@ -5142,9 +5186,10 @@ class IntegrationOrchestrator:
         """
         now = time.monotonic()
         waiting = [{"source": source, "turn": item.get("turn"), "question": item["pending"].question}
-                   for source, item in self._tool_pending.items() if item.get("expires", now + 1) > now]
-        waiting += [{"source": source, "turn": draft.get("turn"), "question": self._message_draft_question(draft)}
-                    for source, draft in self._message_draft.items() if draft.get("expires", now + 1) > now]
+                   for source, item in self._tool_pending.copy().items() if item.get("expires", now + 1) > now]
+        waiting += [{"source": source, "turn": draft.get("turn"), "question": self._message_draft_question(draft),
+                     "requires_text": not (draft["contact"] and draft["message"])}
+                    for source, draft in self._message_draft.copy().items() if draft.get("expires", now + 1) > now]
         return waiting
 
     async def _stage_tts(self, text: str, personality: Personality) -> Any:
@@ -5231,13 +5276,29 @@ class IntegrationOrchestrator:
         except ImportError:
             pt = personality
 
+        options: dict[str, Any] = {}
+        if _MODEL_TURN.get() is not None and self.reply_expression in {"warm", "bright", "gentle"}:
+            # Older speech plugins only accept (text, personality). Never retry
+            # a synthesis call just to discover its signature.
+            from Agent_Guru.speech.models import EmotionType
+
+            try:
+                param = inspect.signature(fn).parameters.get("emotion")
+            except (TypeError, ValueError):
+                param = None
+            if param and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+                options["emotion"] = EmotionType.SAD if self.reply_expression == "gentle" else EmotionType.HAPPY
+
         def synthesize(sentence: str) -> tuple[Any, int]:
-            out = fn(sentence, pt)
+            out = fn(sentence, pt, **options)
             audio, rate = out if isinstance(out, tuple) and len(out) == 2 else (out, 22050)
             return np.asarray(audio, dtype=np.float32), int(rate)
 
+        def play(samples: Any, rate: int) -> None:
+            play_and_wait(samples, rate, meter=self.playback_meter)
+
         result = await speak_streaming(
-            text, synthesize, play_and_wait, synth_timeout_s=TTS_TIMEOUT_S,
+            text, synthesize, play, synth_timeout_s=TTS_TIMEOUT_S,
             text_timeout_s=text_timeout_s, capped=capped or (lambda: False),
         )
         logger.info(
@@ -5328,7 +5389,7 @@ class IntegrationOrchestrator:
                         # its ImportError is what selects the pyttsx3 fallback.
                         from Agent_Guru.speech.audio.portaudio_lock import play_and_wait
 
-                        play_and_wait(padded, sample_rate)
+                        play_and_wait(padded, sample_rate, meter=self.playback_meter)
 
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(None, _play)

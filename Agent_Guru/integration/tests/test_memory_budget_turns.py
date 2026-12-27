@@ -53,7 +53,7 @@ class _Allow:
 
 
 @pytest.fixture
-def session(tmp_path, monkeypatch):
+def session(tmp_path, monkeypatch, request):
     loaded = asyncio.Event()
     loaded.set()
 
@@ -69,7 +69,7 @@ def session(tmp_path, monkeypatch):
     monkeypatch.setattr(
         user_memory_module, "_user_memory", user_memory_module.UserMemory(path=tmp_path / "user_memory.json"),
     )
-    memory = MemoryManager(platform_override="test-platform")
+    memory = MemoryManager(platform_override=getattr(request, "param", "test-platform"))
     llm = _LLM()
     orch = IntegrationOrchestrator(
         speech_engine=None, vision_engine=None, llm_runtime=llm, platform_controller=object(),
@@ -89,6 +89,55 @@ def session(tmp_path, monkeypatch):
 
 async def _remember(session) -> None:
     await session.memory.store_interaction("GURU", "My sister's name is Priya and she lives in Pune.", "Noted.")
+
+
+@pytest.mark.parametrize("session", ["windows"], indirect=True)
+async def test_cold_desktop_turn_survives_shutdown_before_encoding(session, tmp_path, monkeypatch):
+    monkeypatch.setattr(MemoryManager, "_resolve_db_path", staticmethod(lambda: tmp_path / "turn.db"))
+    memory = session.memory
+    session.loaded.clear()
+    question = "What is the capital of France?"
+    try:
+        assert await memory.initialize()
+        result = await session.turn(question)
+        assert result.llm_response == "Okay."
+        saved = await memory.recall("GURU")
+        assert [(item["user_message"], item["ai_message"]) for item in saved] == [(question, "Okay.")]
+    finally:
+        await asyncio.wait_for(memory.shutdown(), GUARD_S)
+
+    session.loaded.set()
+    reopened = MemoryManager(platform_override="windows")
+    try:
+        assert await reopened.initialize()
+        assert await reopened.recall("GURU") == saved
+        assert await reopened.search(question, personality="GURU") == saved
+        assert await reopened.recall("MAYA") == []
+    finally:
+        await reopened.shutdown()
+
+
+@pytest.mark.parametrize("session", ["windows"], indirect=True)
+async def test_pending_turn_already_in_chat_needs_no_encoder(session, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(MemoryManager, "_resolve_db_path", staticmethod(lambda: tmp_path / "chat.db"))
+    session.loaded.clear()
+    try:
+        assert await session.memory.initialize()
+        first = await session.turn("What is the capital of France?")
+        second = await session.turn("How many days are in a week?")
+        assert first.llm_response == second.llm_response == "Okay."
+        assert session.memory.interaction_count() == 2
+        assert second.memory_context == []
+        assert "Memory stage exceeded" not in caplog.text
+        session.loaded.set()
+        await _remember(session)
+        third = await session.turn("What is my sister's name?")
+        assert [r["user_message"] for r in third.memory_context] == [
+            "My sister's name is Priya and she lives in Pune.",
+        ]
+    finally:
+        session.loaded.set()
+        await session.memory.shutdown()
 
 
 async def test_a_turn_during_the_load_answers_without_memory_after_its_budget(session, caplog):

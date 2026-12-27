@@ -213,4 +213,5 @@ async def test_a_first_question_is_answered_before_any_small_talk(session):
     note = first[-1].content.rsplit("\n", 1)[0]
     assert "Ask how they're doing" not in note  # nosec B101
     assert "start your reply with the answer" in note  # nosec B101
+    assert "give just the answer" in note
     assert "If the user is greeting you" in note  # nosec B101  a greeting still gets one back

@@ -124,6 +124,59 @@ def _start_blocked_playback(sd: FakeSounddevice) -> threading.Thread:
     return thread
 
 
+def test_level_follows_playback_and_clears_on_interruption(monkeypatch):
+    meter = portaudio_lock.PlaybackMeter()
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(portaudio_lock, "time", types.SimpleNamespace(monotonic=lambda: clock.now))
+    samples = np.repeat(np.array([0, 0.5, 0.1], dtype=np.float32), 1600)
+
+    def play(data, samplerate):
+        assert data is samples and samplerate == 16000
+        assert meter.level == 0
+
+    def wait():
+        assert meter.level == 0
+        clock.now = 0.12
+        assert meter.level == 8
+        clock.now = 0.22
+        assert meter.level == 2
+        raise PortAudioErrorForTest
+
+    class PortAudioErrorForTest(Exception):
+        pass
+
+    monkeypatch.setitem(sys.modules, "sounddevice", types.SimpleNamespace(play=play, wait=wait))
+    with pytest.raises(PortAudioErrorForTest):
+        portaudio_lock.play_and_wait(samples, 16000, meter=meter)
+    assert meter.level == 0
+
+
+def test_stereo_levels_follow_frames_instead_of_alternating_channels(monkeypatch):
+    meter = portaudio_lock.PlaybackMeter()
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(portaudio_lock, "time", types.SimpleNamespace(monotonic=lambda: clock.now))
+    samples = np.zeros((3200, 2), dtype=np.float32)
+    samples[:1600, 1] = 0.5
+    meter.start(samples, 16000)
+    assert meter.level == 8
+    clock.now = 0.12
+    assert meter.level == 0
+
+
+def test_a_broken_meter_cannot_interrupt_playback(monkeypatch):
+    calls = []
+    meter = portaudio_lock.PlaybackMeter()
+
+    def fail(*args):
+        raise ValueError("meter unavailable")
+
+    monkeypatch.setattr(meter, "start", fail)
+    sd = types.SimpleNamespace(play=lambda *a, **k: calls.append("play"), wait=lambda: calls.append("wait"))
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+    portaudio_lock.play_and_wait(np.ones(8), 16000, meter=meter)
+    assert calls == ["play", "wait"] and meter.level == 0
+
+
 class TestReinitialiseIfIdle:
     def test_reinitialises_when_nothing_is_playing(self, monkeypatch):
         sd = _install(monkeypatch)

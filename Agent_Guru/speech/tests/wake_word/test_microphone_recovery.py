@@ -128,6 +128,31 @@ def _install(monkeypatch: pytest.MonkeyPatch, sd: FakeSounddevice) -> FakeClock:
     return clock
 
 
+async def test_command_level_expires_and_a_muted_read_cannot_restore_it(monkeypatch):
+    clock = _install(monkeypatch, FakeSounddevice(["ok"]))
+    manager = wwm.WakeWordManager(wwm.WakeWordManagerConfig(platform="windows"))
+    manager._audio_capture = object()
+    samples = np.full(4000, 0.25, dtype=np.float32)
+
+    async def read(*args):
+        return samples
+
+    monkeypatch.setattr(manager, "_device_call", read)
+    assert await manager.capture_command_audio(chunks=1) == samples.tobytes()
+    assert manager.command_level == 6
+    clock.now += 0.5
+    assert manager.command_level == 0
+
+    async def mute_during_read(*args):
+        manager.set_muted(True)
+        manager.set_muted(False)
+        return samples
+
+    monkeypatch.setattr(manager, "_device_call", mute_during_read)
+    assert await manager.capture_command_audio(chunks=1) == b""
+    assert manager.command_level == 0
+
+
 def _capture_until_audio(capture: wwm._AudioCapture, limit: int = 200) -> bool:
     """Capture until real audio arrives. Bounded, so broken code fails, not hangs."""
     return any(capture.capture().any() for _ in range(limit))

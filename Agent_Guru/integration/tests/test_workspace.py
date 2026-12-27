@@ -57,7 +57,9 @@ class FakeOrch:
     def pending_questions(self):
         return list(self.questions)
 
-    async def run_text_turn(self, text, source="typed"):
+    async def run_text_turn(self, text, source="typed", *, personality, expected_question):
+        self.expected_question = expected_question
+        self.personality = personality.value
         self.ran.append((text, source))
 
 
@@ -85,6 +87,7 @@ def test_a_typed_turn_runs_as_this_windows_source(workspace):
     status, _ = post(workspace, "/api/turn", {"text": "hello"})
     settle(workspace)
     assert status == 202 and workspace.orch.ran == [("hello", ws.SOURCE)]  # nosec B101
+    assert workspace.orch.expected_question == 0
     assert post(workspace, "/api/turn", {"text": "   "})[0] == 400  # nosec B101
     assert post(workspace, "/api/turn", {"text": "x" * (ws.MAX_TEXT + 1)})[0] == 400  # nosec B101
 
@@ -97,16 +100,114 @@ def test_a_question_asked_by_voice_cannot_be_answered_from_the_window(workspace)
 
 def test_an_answer_needs_the_exact_turn_that_asked(workspace):
     workspace.orch.questions = [{"source": ws.SOURCE, "turn": 7, "question": "Delete the file?"}]
+    workspace.on_event(event("turn.started", source=ws.SOURCE, turn_id=7, personality="maya"))
+    assert post(workspace, "/api/answer", {"source": ws.SOURCE, "turn": True, "yes": True})[0] == 400
     assert post(workspace, "/api/answer", {"source": ws.SOURCE, "turn": 6, "yes": True})[0] == 409  # nosec B101
     assert workspace.orch.ran == []  # nosec B101
     assert post(workspace, "/api/answer", {"source": ws.SOURCE, "turn": 7, "yes": False})[0] == 202  # nosec B101
     settle(workspace)
     assert workspace.orch.ran == [("no", ws.SOURCE)]  # nosec B101
+    assert workspace.orch.expected_question == 7 and workspace.orch.personality == "maya"
 
 
 def test_the_window_sees_which_question_is_waiting(workspace):
     workspace.orch.questions = [{"source": "voice", "turn": 3, "question": "Send it?"}]
     assert workspace.state({})[1]["questions"] == workspace.orch.questions  # nosec B101
+
+
+async def test_queued_answer_cannot_cancel_a_replacement_question():
+    orch = _real_orchestrator(None)
+    window = ws.Workspace(orch, asyncio.get_running_loop())
+    orch._turn_gate = asyncio.Lock()
+    await orch._turn_gate.acquire()
+    draft = {"app": "test", "contact": "Example", "message": "Hello", "expires": 1e12, "turn": 7}
+    orch._message_draft[ws.SOURCE] = draft
+    try:
+        async with asyncio.timeout(5):
+            assert post(window, "/api/answer", {"source": ws.SOURCE, "turn": 7, "yes": False})[0] == 202
+            while not orch._turns_waiting:
+                await asyncio.sleep(0)
+            orch._message_draft[ws.SOURCE] = dict(draft, turn=8, message="A different draft")
+            orch._turn_gate.release()
+            while not window.turns or window.turns[-1]["status"] == "working":
+                await asyncio.sleep(0)
+            assert [q["turn"] for q in orch.pending_questions()] == [8]
+            assert window.turns[-1]["status"] == "stale"
+            assert window.waiting == 0
+    finally:
+        await orch.events.close()
+        orch.close_scheduler()
+
+
+async def test_a_followup_draft_question_has_its_own_turn():
+    orch = _real_orchestrator(None)
+    orch._message_draft[ws.SOURCE] = {
+        "app": "test", "contact": "Example", "message": "", "turn": 7, "expires": 1e12,
+    }
+    try:
+        result = await orch.run_text_turn("Hello", source=ws.SOURCE)
+        assert "Hello" in result.reply
+        assert orch.pending_questions()[0]["turn"] == result.turn_id
+    finally:
+        orch.close_scheduler()
+
+
+async def test_missing_message_text_is_not_a_yes_no_question():
+    orch = _real_orchestrator(None)
+    window = ws.Workspace(orch, asyncio.get_running_loop())
+    orch._message_draft[ws.SOURCE] = {
+        "app": "test", "contact": "Example", "message": "", "turn": 7, "expires": 1e12,
+    }
+    try:
+        assert post(window, "/api/answer", {"source": ws.SOURCE, "turn": 7, "yes": True})[0] == 409
+        assert window.state({})[1]["questions"][0]["requires_text"]
+    finally:
+        await orch.events.close()
+        orch.close_scheduler()
+
+
+async def test_queued_text_cannot_answer_a_question_asked_later():
+    orch = _real_orchestrator(None)
+    window = ws.Workspace(orch, asyncio.get_running_loop())
+    orch._turn_gate = asyncio.Lock()
+    await orch._turn_gate.acquire()
+    try:
+        async with asyncio.timeout(5):
+            assert post(window, "/api/turn", {"text": "no"})[0] == 202
+            while not orch._turns_waiting:
+                await asyncio.sleep(0)
+            orch._message_draft[ws.SOURCE] = {
+                "app": "test", "contact": "Example", "message": "Hello", "turn": 7, "expires": 1e12,
+            }
+            orch._turn_gate.release()
+            while not window.turns or window.turns[-1]["status"] == "working":
+                await asyncio.sleep(0)
+            assert [q["turn"] for q in orch.pending_questions()] == [7]
+            assert window.turns[-1]["status"] == "stale"
+    finally:
+        await orch.events.close()
+        orch.close_scheduler()
+
+
+async def test_cancelling_a_waiter_clears_the_queue_in_the_window():
+    orch = _real_orchestrator(None)
+    window = ws.Workspace(orch, asyncio.get_running_loop())
+    orch._turn_gate = asyncio.Lock()
+    await orch._turn_gate.acquire()
+    waiter = asyncio.create_task(orch.run_text_turn("hello", source=ws.SOURCE))
+    try:
+        async with asyncio.timeout(5):
+            while not window.waiting:
+                await asyncio.sleep(0)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            await asyncio.sleep(0)
+            assert window.state({})[1]["waiting"] == 0
+    finally:
+        orch._turn_gate.release()
+        await orch.events.close()
+        orch.close_scheduler()
 
 
 def test_turns_and_the_queue_come_from_events(workspace):
@@ -121,6 +222,18 @@ def test_turns_and_the_queue_come_from_events(workspace):
     row = workspace.state({})[1]["turns"][0]
     assert (row["heard"], row["said"], row["sources"]) == ("hi", "hello", ["https://example.test/a"])  # nosec B101
     assert workspace.state({})[1]["orb"] == "idle"  # nosec B101
+
+
+def test_unchanged_poll_omits_history_but_refreshes_pending_questions(workspace):
+    workspace.on_event(event("turn.started", source=ws.SOURCE, turn_id=1, heard="hello"))
+    full = workspace.state({})[1]
+    cursor = {"since": str(full["seq"])}
+    workspace.orch.questions = [{"source": ws.SOURCE, "turn": 1, "question": "Continue?"}]
+    fresh = workspace.state(cursor)[1]
+    assert "turns" not in fresh and fresh["questions"] == workspace.orch.questions
+    workspace.on_event(event("turn.finished", source_turn=1, said="Hi"))
+    assert workspace.state(cursor)[1]["turns"][0]["said"] == "Hi"
+    assert workspace.state({})[1]["turns"][0]["heard"] == "hello"
 
 
 PRIVACY_KEYS = ("AGENT_GURU_LEARN_FACTS", "AGENT_GURU_TRACES", "AGENT_GURU_RESEARCH")
@@ -322,7 +435,7 @@ def test_a_turn_that_ends_with_no_record_does_not_stay_working(workspace):
 def test_a_message_the_queue_turns_away_is_shown(workspace, status, message):
     """It starts no turn, so no event names it and the message just vanished."""
 
-    async def full(text, source="typed"):
+    async def full(text, source="typed", *, personality, expected_question):
         return SimpleNamespace(error=status, llm_response=message)
 
     workspace.orch.run_text_turn = full
@@ -384,6 +497,73 @@ def test_the_question_that_was_met_with_silence_is_answered_in_its_own_row():
     assert started == ["What is two plus two? Answer in one short sentence."]  # nosec B101
     assert [(r["turn"], r["heard"], r["said"]) for r in rows] == [  # nosec B101
         (1, "What is two plus two? Answer in one short sentence.", "Four.")]
+
+
+async def test_a_typed_question_about_guru_keeps_maya_as_the_speaker():
+    from Agent_Guru.integration.orchestrator import Personality
+
+    class Model:
+        async def complete(self, request):
+            return SimpleNamespace(content="A teacher.", finish_reason="stop", tool_calls=[])
+
+    orch = _real_orchestrator(Model())
+    window = ws.Workspace(orch, asyncio.get_running_loop())
+    try:
+        result = await orch.run_text_turn("What does guru mean?", personality=Personality.MAYA, source=ws.SOURCE)
+        await asyncio.sleep(0)
+        assert result.personality == Personality.MAYA  # nosec B101
+        assert window.state({})[1]["turns"][-1]["personality"] == "maya"  # nosec B101
+    finally:
+        window.unsubscribe()
+        orch.close_scheduler()
+
+
+async def test_a_local_reply_does_not_inherit_the_last_emotion():
+    class Model:
+        async def complete(self, request):
+            return SimpleNamespace(content="Congratulations!", finish_reason="stop", tool_calls=[])
+
+    orch = _real_orchestrator(Model())
+    window = ws.Workspace(orch, asyncio.get_running_loop())
+    try:
+        await orch.run_text_turn("I'm so happy today!", source=ws.SOURCE)
+        await asyncio.sleep(0)
+        first = window.state({})[1]
+        result = await orch.run_text_turn("What time is it?", source=ws.SOURCE)
+        await asyncio.sleep(0)
+        assert result.reply.startswith("It's ")  # nosec B101
+        assert [m["emotion"] for m in orch._chat_history if m["role"] == "user"] == ["happy", "neutral"]  # nosec B101
+        assert first["expression"] == "warm" and window.state({})[1]["expression"] == "neutral"  # nosec B101
+        assert "emotion" not in first["turns"][0]  # nosec B101
+    finally:
+        window.unsubscribe()
+        orch.close_scheduler()
+
+
+def test_workspace_persona_is_validated_and_forwarded(workspace):
+    async def reply(text, personality, source, *, expected_question):
+        assert expected_question == 0
+        workspace.orch.ran.append((text, personality.value, source))
+
+    workspace.orch.run_text_turn = reply
+    assert post(workspace, "/api/turn", {"text": "hello", "personality": "other"})[0] == 400  # nosec B101
+    assert post(workspace, "/api/turn", {"text": "hello", "personality": "maya"})[0] == 202  # nosec B101
+    settle(workspace)
+    assert workspace.orch.ran == [("hello", "maya", ws.SOURCE)]  # nosec B101
+
+
+def test_the_meter_is_silent_outside_command_capture_and_while_muted(workspace):
+    workspace.orch.microphone = SimpleNamespace(muted=False, command_level=5)
+    level = workspace.routes()[("GET", "/api/level")]
+    assert level({}) == (200, {"level": 0})  # nosec B101
+    workspace.on_event(event("listen.started", personality="maya"))
+    assert level({}) == (200, {"level": 5})  # nosec B101
+    assert workspace.state({})[1]["personality"] == "maya"  # nosec B101
+    workspace.orch.microphone.muted = True
+    assert level({}) == (200, {"level": 0})  # nosec B101
+    workspace.on_event(event("listen.finished"))
+    workspace.orch.microphone.muted = False
+    assert level({}) == (200, {"level": 0})  # nosec B101
 
 
 def test_a_refused_typed_turn_shows_the_refusal_not_silence():

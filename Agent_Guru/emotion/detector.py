@@ -31,7 +31,8 @@ _EMOTION_KEYWORDS: list[tuple[tuple[str, ...], dict[str, float]]] = [
     (
         ("frustrated", "frustrating", "ugh", "so annoying", "doesnt work",
          "not working", "keeps failing", "why wont", "cant get this",
-         "wont work", "this is broken", "useless", "sick of this"),
+         "wont work", "this is broken", "useless", "sick of this",
+         "great, another crash", "great, another error", "great, it crashed again"),
         {"frustrated": 0.8, "angry": 0.1, "neutral": 0.1},
     ),
     (
@@ -66,21 +67,25 @@ _EMOTION_KEYWORDS: list[tuple[tuple[str, ...], dict[str, float]]] = [
     (
         ("so excited", "cant wait", "this is amazing", "thats awesome",
          "incredible", "this is great", "omg", "oh my god",
-         "no way", "im excited"),
+         "no way", "im excited", "i am excited"),
         {"excited": 0.7, "happy": 0.2, "neutral": 0.1},
     ),
     (
-        ("so happy", "im happy", "i feel happy", "wonderful",
+        ("so happy", "im happy", "i am happy", "i feel happy", "wonderful",
+         "main khush hoon", "main khush hun", "main bahut khush hoon", "main bahut khush hun",
+         "main bohot khush hoon", "main bohot khush hun",
          "i love this", "i love it", "fantastic", "thats perfect"),
         {"happy": 0.8, "neutral": 0.2},
     ),
     (
-        ("so sad", "i feel sad", "terrible", "i feel awful", "want to cry",
-         "upset", "heartbroken", "feel bad", "feel down"),
+        ("so sad", "i feel sad", "im sad", "i am sad", "terrible", "i feel awful", "want to cry",
+         "mera mood kharab hai", "mera mood bahut kharab hai", "mera mood bohot kharab hai", "main udaas hoon",
+         "upset", "upsetting", "heartbroken", "feel bad", "feel down"),
         {"sad": 0.8, "neutral": 0.2},
     ),
     (
-        ("angry", "furious", "i hate", "pissed", "rage", "so mad", "enraged", "outraged"),
+        ("angry", "furious", "i hate", "pissed", "rage", "so mad", "enraged", "outraged",
+         "mujhe gussa aa raha hai", "mujhe bahut gussa aa raha hai"),
         {"angry": 0.8, "neutral": 0.2},
     ),
     (
@@ -92,19 +97,25 @@ _EMOTION_KEYWORDS: list[tuple[tuple[str, ...], dict[str, float]]] = [
 
 _NEUTRAL_SCORES: dict[str, float] = {"neutral": 0.8, "happy": 0.1, "sad": 0.1}
 
-# Each group's keywords as one pattern that matches them only at the start of
-# a word. They were matched as plain substrings, so "ugh" fired inside
-# roughly, enough, through, though, thought, bought, daughter and laugh, and
-# "rage" inside average, storage, garage and coverage: "And roughly how many
-# people live there?" was answered as if the user were frustrated, and 11 of
-# 22 ordinary sentences tried were given an emotion. The end of the word is
-# left open so inflections still count ("upsetting", "angrily"). "enraged"
-# and "outraged" were caught only through the substring "rage", so they are
-# listed above instead.
+# Both boundaries matter. Otherwise "roughly" matches "ugh" and
+# "I love Italian food" matches "I love it".
 _EMOTION_PATTERNS: list[tuple[re.Pattern[str], dict[str, float]]] = [
-    (re.compile(r"\b(?:" + "|".join(map(re.escape, keywords)) + ")"), scores)
+    (re.compile(r"\b(?:" + "|".join(map(re.escape, keywords)) + r")\b"), scores)
     for keywords, scores in _EMOTION_KEYWORDS
 ]
+
+# Limit negation to the cue it modifies. A later clause can express a different feeling.
+_NEGATED = re.compile(
+    r"\b(?:not|never|no longer|isnt|arent|wasnt|dont|didnt)\s+"
+    r"(?:(?:even|particularly|really|very|so|that|quite|feeling|feel|at all)\s+){0,3}$"
+)
+_MENTION = re.compile(r'\b(?:word|define|spell|meaning of|what does|synonym for|translate)\s+"?$')
+_WAKE_PREFIX = re.compile(r"^(?:hey|hi|hello)\s+(?:guru|maya)\b[,!.\s]*")
+_GOOD_NEWS = re.compile(r"i (?:just |finally )?(?:got|landed) my dream job[.!]*")
+_FEELING = re.compile(
+    r"(?:^|\bbut |\band now |, )(?:im |i am |i feel )(?:feeling )?"
+    r"(?:(?:very|really|so|quite) )?(happy|sad|fine now|okay now)\b"
+)
 
 
 @dataclass
@@ -238,11 +249,24 @@ class EmotionDetector:
             return _NEUTRAL_SCORES
 
         # Normalize: lowercase, strip apostrophes - O(T)
-        t = text.lower().replace("'", "").replace("\u2019", "")
+        t = _WAKE_PREFIX.sub("", text.strip().lower().replace("'", "").replace("\u2019", ""))
 
-        # Check each emotion group - short-circuits on first match
+        if _GOOD_NEWS.fullmatch(t):
+            return {"excited": 0.7, "happy": 0.2, "neutral": 0.1}
+        # A direct statement of how the speaker feels now takes precedence
+        # over an earlier clause or a follow-up like "tell me more".
+        feeling = None
+        for report in _FEELING.finditer(t):
+            feeling = report.group(1)
+        if feeling in {"happy", "sad"}:
+            return {feeling: 0.8, "neutral": 0.2}
+        if feeling:
+            return _NEUTRAL_SCORES
         for pattern, scores in _EMOTION_PATTERNS:
-            if pattern.search(t):
+            for match in pattern.finditer(t):
+                prefix = t[max(0, match.start() - 64):match.start()]
+                if _NEGATED.search(prefix) or _MENTION.search(prefix):
+                    continue
                 return scores
 
         return _NEUTRAL_SCORES

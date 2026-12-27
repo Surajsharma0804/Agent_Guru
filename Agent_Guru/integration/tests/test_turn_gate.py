@@ -135,6 +135,18 @@ async def test_turns_past_the_queue_limit_are_turned_away_and_logged(assistant, 
     assert all(r.error != "busy" for r in done)
 
 
+async def test_only_one_queued_yes_can_confirm_the_same_question(assistant):
+    orch = assistant.orch
+    question = await orch.run_text_turn("what is the weather like today", source="workspace")
+    assert question.awaiting_reply
+    results = await asyncio.gather(*(
+        orch.run_text_turn("yes", source="workspace", expected_question=question.turn_id)
+        for _ in range(3)
+    ))
+    assert assistant.browser.opened == [URL]
+    assert [r.error for r in results] == [None, "stale", "stale"]
+
+
 async def test_a_voice_yes_does_not_answer_a_typed_question(assistant):
     orch, browser = assistant.orch, assistant.browser
     asked = await orch.run_text_turn("what is the weather like today")

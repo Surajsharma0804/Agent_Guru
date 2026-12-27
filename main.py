@@ -690,13 +690,12 @@ async def run() -> None:
         personality_name = detection.personality.value.upper()
         logger.info("Wake word: '%s' → %s", detection.wake_word, personality_name)
         logger.info("[%s] Listening for your command...", personality_name)
-        orch.events.publish("listen.started")
-
-        await asyncio.sleep(0.5)
+        orch.events.publish("listen.started", personality=detection.personality.value.lower())
 
         import numpy as np
         greeted = False
         try:
+            await asyncio.sleep(0.5)
             audio_bytes, greeted = await listen_after_wake(orch, wake_manager, detection.wake_word, getattr(detection, "audio_chunk", None))
             if not audio_bytes:
                 logger.info("[%s] No command followed the wake word - not starting a turn.", personality_name)

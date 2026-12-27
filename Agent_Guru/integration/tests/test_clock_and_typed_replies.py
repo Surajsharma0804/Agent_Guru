@@ -10,6 +10,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -48,6 +49,20 @@ async def test_the_clock_allow_does_not_carry_another_step():
         orch.close_scheduler()
 
 
+async def test_clock_reply_never_waits_for_semantic_recall():
+    orch = _orchestrator()
+    search = AsyncMock(return_value=[])
+    save = AsyncMock(return_value=True)
+    orch.memory = SimpleNamespace(search=search, store_interaction=save)
+    try:
+        result = await orch.run_text_turn("what time is it")
+        assert result.policy_allowed and result.reply.startswith("It's ")
+        save.assert_awaited_once()
+        search.assert_not_awaited()
+    finally:
+        orch.close_scheduler()
+
+
 async def test_cold_model_keeps_clock_available_without_duplicate_inference(monkeypatch):
     import asyncio
 
@@ -65,6 +80,8 @@ async def test_cold_model_keeps_clock_available_without_duplicate_inference(monk
     monkeypatch.setenv("OLLAMA_MODEL", "gemma3:1b")
     monkeypatch.setattr("Agent_Guru.llm.model_catalog.warm_local_model", warm)
     orch.llm_runtime = SimpleNamespace(infer=answer)
+    search = AsyncMock(return_value=[])
+    orch.memory = SimpleNamespace(search=search, store_interaction=AsyncMock(return_value=True))
     try:
         orch.start_model_warmup("http://127.0.0.1:11434")
         orch.start_model_warmup("http://127.0.0.1:11434")
@@ -73,9 +90,11 @@ async def test_cold_model_keeps_clock_available_without_duplicate_inference(monk
         assert not orch._chat_history
         assert (await orch.run_text_turn("what time is it")).reply.startswith("It's ")
         assert calls == ["gemma3:1b"]
+        search.assert_not_awaited()
         ready.set()
         await asyncio.sleep(0)
         assert (await orch.run_text_turn("What is the capital of France?")).reply == "Paris"
+        search.assert_awaited_once()
     finally:
         ready.set()
         orch.close_scheduler()

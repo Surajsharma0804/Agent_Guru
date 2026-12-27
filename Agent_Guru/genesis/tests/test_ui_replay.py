@@ -282,6 +282,47 @@ def test_the_tabs_work_from_the_keyboard(workspace_page):
     assert errors == []  # nosec B101
 
 
+def test_maya_draft_and_voice_levels_follow_the_active_speaker(workspace_page):
+    fake, page, errors = workspace_page
+    requests = []
+
+    def turn(route):
+        requests.append(route.request.post_data_json)
+        route.fulfill(status=202, json={"accepted": True})
+
+    page.route("**/api/turn", turn)
+    page.route("**/api/level", lambda route: route.fulfill(json={"level": 6}))
+    page.fill("#text", "Good morning")
+    page.click("#maya")
+    assert page.input_value("#text") == "Good morning"  # nosec B101
+    page.press("#text", "Enter")
+    wait_until(page, "document.getElementById('text').value === ''")
+    assert requests == [{"text": "Good morning", "personality": "maya"}]  # nosec B101
+    fake.state.update(orb="speaking", personality="guru", expression="gentle")
+    page.wait_for_selector('#p-talk[data-persona="guru"][data-level="6"] #orb[data-expression="gentle"]')
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_selector("#p-talk:not([data-level])")
+    assert page.locator("#sphere").evaluate("n => !n.getAnimations().length")  # nosec B101
+    fake.state.update(orb="idle", expression="neutral")
+    page.wait_for_selector('#p-talk[data-persona="maya"] #orb[data-expression="neutral"]')
+    assert page.get_attribute("#text", "placeholder") == "Ask Maya anything..." and not errors  # nosec B101
+
+
+def test_a_late_meter_response_cannot_reactivate_the_waveform(workspace_page):
+    fake, page, errors = workspace_page
+    held = []
+    page.route("**/api/level", lambda route: held.append(route))
+    fake.state.update(orb="listening")
+    page.wait_for_selector('#orb[data-state="listening"]')
+    page.wait_for_timeout(100)
+    assert held  # nosec B101
+    fake.state.update(orb="muted", microphone="muted")
+    page.wait_for_selector('#orb[data-state="muted"]')
+    for route in held:
+        route.fulfill(json={"level": 8})
+    assert page.get_attribute("#p-talk", "data-level") is None and not errors  # nosec B101
+
+
 @pytest.mark.timeout(60)
 def test_a_refresh_leaves_keyboard_focus_on_the_yes_button(workspace_page):
     """The lists were rebuilt every 400 ms, so Yes could not be reached without a mouse."""
@@ -518,7 +559,6 @@ def test_privacy_controls_show_runtime_values_and_overrides(engine, tmp_path, mo
         server.stop()
 
 
-@pytest.mark.timeout(60)
 def test_the_studio_shows_and_saves_the_owners_name(workspace_page):
     fake, page, errors = workspace_page
     page.click("#t-studio")
@@ -540,4 +580,152 @@ def test_the_window_says_when_the_assistant_has_gone_and_when_it_is_back(workspa
     wait_until(page, "document.getElementById('orb-label').textContent === 'The assistant is not running'")
     page.unroute("**/api/workspace")
     wait_until(page, "document.getElementById('orb-label').textContent === 'Idle'")
+    assert errors == []  # nosec B101
+
+
+def test_stalled_workspace_read_recovers_and_stops_meter(workspace_page):
+    fake, page, errors = workspace_page
+    fake.state.update(orb="listening")
+    page.route("**/api/level", lambda route: route.fulfill(json={"level": 7}))
+    page.wait_for_selector('#p-talk[data-level="7"]')
+    held = []
+    page.route("**/api/workspace", lambda route: held.append(route))
+    page.wait_for_selector('body[data-link="offline"]', timeout=6000)
+    assert held and page.get_attribute("#p-talk", "data-level") is None
+    fake.state.update(orb="idle")
+    page.unroute("**/api/workspace")
+    for route in held:
+        route.abort()
+    page.wait_for_selector('body[data-link="online"] #orb[data-state="idle"]', timeout=6000)
+    assert not errors
+
+
+def test_a_double_click_answers_a_question_once(workspace_page):
+    fake, page, errors = workspace_page
+    fake.state.update(questions=[{"source": "workspace", "turn": 7, "question": "Continue?"}])
+    held = []
+    page.route("**/api/answer", lambda route: held.append(route))
+    page.locator(".question button").first.dblclick()
+    page.wait_for_timeout(200)
+    assert len(held) == 1
+    assert page.locator(".question button:disabled").count() == 2
+    held[0].fulfill(status=409, json={"error": "No longer pending"})
+    wait_until(page, "document.getElementById('live').textContent === 'No longer pending'")
+    assert not errors
+
+
+def test_a_message_draft_asks_for_text_without_confirmation_buttons(workspace_page):
+    fake, page, errors = workspace_page
+    fake.state.update(questions=[{"source": "workspace", "turn": 8, "question": "Who?", "requires_text": True}])
+    page.wait_for_selector(".question")
+    assert page.locator(".question button").count() == 0
+    sent = []
+
+    def receive(route):
+        sent.append(route.request.post_data_json)
+        route.fulfill(status=202, json={"accepted": True})
+
+    page.route("**/api/turn", receive)
+    page.fill("#text", "Example")
+    page.press("#text", "Enter")
+    wait_until(page, "document.getElementById('text').value === ''")
+    assert sent == [{"text": "Example", "question": 8}] and not errors
+
+
+def test_a_full_queue_allows_retry_of_the_same_question(workspace_page):
+    fake, page, errors = workspace_page
+    fake.state.update(questions=[{"source": "workspace", "turn": 7, "question": "Continue?"}])
+    attempts = []
+
+    def busy(route):
+        attempts.append(route.request.post_data_json)
+        fake.state["turns"] = [{"turn": None, "source": "workspace", "heard": "yes",
+                                "said": "Please try again.", "status": "busy"}]
+        route.fulfill(status=202, json={"accepted": True})
+
+    page.route("**/api/answer", busy)
+    page.locator(".question button").first.click()
+    page.wait_for_selector(".turn .said")
+    assert page.locator(".question button:enabled").count() == 2
+    assert attempts == [{"source": "workspace", "turn": 7, "yes": True}] and not errors
+
+
+def test_new_reply_preserves_existing_reading_position_and_selection(workspace_page):
+    fake, page, errors = workspace_page
+    fake.state["turns"] = [{"turn": i, "source": "workspace", "heard": str(i), "said": "Answer " + str(i)}
+                           for i in range(200)]
+    page.wait_for_selector(".turn:nth-child(200)")
+    page.evaluate("""() => {
+        document.querySelector('.conversation').scrollTop = 0;
+        getSelection().selectAllChildren(document.querySelector('.said'));
+    }""")
+    fake.state["turns"][-1] = dict(fake.state["turns"][-1], said="Revised")
+    wait_until(page, "document.querySelector('.turn:last-child .said').textContent === 'Revised'")
+    assert page.evaluate("getSelection().toString()") == "Answer 0"
+    assert page.evaluate("document.querySelector('.conversation').scrollTop") == 0
+    assert not errors
+
+
+def test_rejected_turn_keeps_the_draft_and_shows_the_error(workspace_page):
+    _, page, errors = workspace_page
+    page.route("**/api/turn", lambda route: route.fulfill(status=409, json={"error": "Turn rejected"}))
+    page.fill("#text", "What time is it?")
+    page.keyboard.press("Enter")
+    wait_until(page, "document.getElementById('live').textContent === 'Turn rejected'")
+    assert page.input_value("#text") == "What time is it?"  # nosec B101
+    assert page.locator("#live").bounding_box()["width"] > 1 and errors == []  # nosec B101
+
+
+def test_failed_schedule_read_is_not_an_empty_schedule(workspace_page):
+    _, page, errors = workspace_page
+    page.route("**/api/tasks", lambda route: route.fulfill(status=503, json={"error": "Schedule unavailable"}))
+    page.click("#t-tasks")
+    page.locator("#tasks li").first.wait_for(timeout=5000)
+    assert "Schedule unavailable" in page.inner_text("#tasks") and errors == []  # nosec B101
+
+
+def test_quick_requests_only_prefill_and_never_replace_a_draft(workspace_page):
+    _, page, errors = workspace_page
+    sent = []
+
+    def accept(route):
+        sent.append(route.request.post_data_json)
+        route.fulfill(status=202, json={"accepted": True})
+
+    page.route("**/api/turn", accept)
+    page.locator("#shortcuts button").first.click(timeout=5000)
+    draft = page.input_value("#text")
+    assert draft and not sent and page.evaluate("document.activeElement.id") == "text"  # nosec B101
+    page.fill("#text", "What time is it?")
+    assert page.locator("#shortcuts button").first.is_disabled()  # nosec B101
+    page.keyboard.press("Enter")
+    wait_until(page, "document.getElementById('text').value === ''")
+    assert sent == [{"text": "What time is it?"}] and errors == []  # nosec B101
+
+
+@pytest.mark.parametrize(("width", "height"), [(390, 844), (1280, 720)])
+def test_idle_workspace_keeps_shortcuts_clear_of_the_footer(workspace_page, width, height):
+    _, page, errors = workspace_page
+    page.set_viewport_size({"width": width, "height": height})
+    page.locator("#orb[aria-label]").wait_for()
+    page.evaluate("document.fonts.ready")
+    shortcuts = page.locator("#shortcuts").bounding_box()
+    footer = page.locator("footer").bounding_box()
+    assert shortcuts["y"] + shortcuts["height"] <= footer["y"]  # nosec B101
+    assert page.evaluate("document.documentElement.scrollWidth") <= width and not errors  # nosec B101
+
+
+def test_command_search_drafts_without_submitting_or_losing_text(workspace_page):
+    _, page, errors = workspace_page
+    sent = []
+    page.on("request", lambda request: sent.append(request.url.endswith("/api/turn")))
+    page.keyboard.press("Control+k")
+    page.fill("#filter", "calendar")
+    page.locator("#examples button").click()
+    assert page.input_value("#text") == "What's on my calendar tomorrow?"  # nosec B101
+    page.click("#browse")
+    assert page.locator("#examples button").count() == 15  # nosec B101
+    assert page.locator("#examples button:enabled").count() == 0  # nosec B101
+    page.keyboard.press("Escape")
+    assert page.input_value("#text") == "What's on my calendar tomorrow?" and not any(sent)  # nosec B101
     assert errors == []  # nosec B101

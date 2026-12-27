@@ -129,6 +129,39 @@ async def _turn(orch):
     return result, start
 
 
+@pytest.mark.parametrize(("text", "tone"), [
+    ("I'm so happy today!", "happy"),
+    ("I feel sad and I want to cry.", "sad"),
+    ("I'm not angry.", None),
+])
+async def test_spoken_tone_reaches_each_sentence_without_changing_the_answer(plays, monkeypatch, text, tone):
+    from Agent_Guru.integration.workspace import Workspace
+
+    orch, speech = _orchestrator(monkeypatch, _Runtime())
+    window = Workspace(orch, asyncio.get_running_loop())
+    synthesize = speech.synthesize_to_array
+    delivered = []
+
+    async def transcribe(audio):
+        return types.SimpleNamespace(text=text, language="en", language_probability=0.99)
+
+    def say(sentence, personality, emotion=None):
+        delivered.append((personality.value, emotion.value if emotion else None))
+        return synthesize(sentence, personality)
+
+    speech.transcribe = transcribe
+    speech.synthesize_to_array = say
+    try:
+        result = await orch.run_pipeline(WakeWordEvent(wake_word="Hey Maya", audio=np.zeros(SR, np.float32).tobytes()))
+        assert delivered == [("maya", tone)] * len(SENTENCES)  # nosec B101
+        assert result.llm_response == ANSWER and len(plays) == len(SENTENCES)  # nosec B101
+        assert window.state({})[1]["personality"] == "maya"  # nosec B101
+        assert window.level({})[1]["level"] == 0  # nosec B101
+    finally:
+        window.unsubscribe()
+        orch.close_scheduler()
+
+
 async def test_the_answer_is_heard_before_it_is_written(plays, monkeypatch):
     runtime = _Runtime()
     orch, speech = _orchestrator(monkeypatch, runtime)

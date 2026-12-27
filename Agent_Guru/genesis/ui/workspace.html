@@ -6,39 +6,71 @@
 <title>Agent Guru</title>
 <link rel="stylesheet" href="ui/tokens.css">
 </head>
-<body>
+<body class="workspace" data-link="connecting">
 <a class="skip" href="#main" data-s="skip">Skip to content</a>
 <div class="shell">
-  <header class="brand"><b>&#9670;</b><span data-s="brand">Agent Guru</span>
-    <span class="spacer"></span>
-    <button class="btn secondary small" id="mute" type="button" aria-pressed="false" data-s="ws.mute"></button>
-    <button class="btn secondary small" id="contrast" type="button" aria-pressed="false" data-s="contrast"></button>
+  <header class="topbar">
+    <div class="wordmark">
+      <svg viewBox="0 0 44 44" aria-hidden="true" fill="currentColor">
+        <path d="M22 1 40 11.5v5L22 6 8 14v16l14 8 14-8v-6h-9l-5-4.5h18V33L22 43 4 33V11.5Z"/>
+        <path d="M22 11 34 18h-8l-4-2.2-6 3.5v6.1l6 3.5 6-3.5h5v2.2L22 34l-10-6V17Z"/>
+      </svg>
+      <span data-s="brand">Agent Guru</span>
+    </div>
+    <div class="utilities">
+      <span id="link" data-s="ws.connecting"></span>
+      <button class="icon-button" id="mute" type="button" aria-pressed="false" disabled>
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6"/><path class="slash" d="M2 2l20 20"/></svg>
+      </button>
+      <button class="icon-button" id="contrast" type="button" aria-pressed="false">
+        <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/></svg>
+      </button>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Sections" id="tabs"></div>
   </header>
-  <div class="tabs" role="tablist" aria-label="Sections" id="tabs"></div>
   <main id="main" tabindex="-1">
 
     <section class="screen" id="p-talk" role="tabpanel" aria-labelledby="t-talk">
       <div class="talk">
         <div class="orb-wrap">
-          <div class="orb" id="orb" data-state="idle" role="img"></div>
-          <p class="orb-label" id="orb-label" aria-live="polite"></p>
+          <div class="visual">
+            <canvas id="wave" width="2400" height="400" aria-hidden="true"></canvas>
+            <div class="orb" id="orb" data-state="idle" role="img">
+              <canvas id="sphere" width="960" height="960"></canvas>
+              <canvas id="dial" width="960" height="960"></canvas>
+            </div>
+          </div>
+          <div class="orb-label"><span id="identity"></span><span id="orb-label" aria-live="polite"></span></div>
+          <h1 data-s="ws.welcome"></h1>
         </div>
         <div class="talk-main">
-          <div id="questions" aria-live="polite"></div>
-          <p class="queue" id="queue" hidden></p>
-          <ol class="turns" id="turns" aria-live="polite"></ol>
+          <div class="conversation">
+            <ol class="turns" id="turns" aria-live="polite"></ol>
+            <p class="queue" id="queue" hidden></p>
+            <div id="questions" aria-live="polite"></div>
+          </div>
           <form id="say" class="say">
             <label class="sr-only" for="text" data-s="ws.say"></label>
-            <textarea id="text" rows="2" maxlength="4000" data-p="ws.say"></textarea>
-            <button class="btn" type="submit" data-s="ws.send"></button>
+            <svg class="icon signal" viewBox="0 0 28 28" aria-hidden="true"><path d="M2 12v4m4-9v14m4-17v20m4-15v10m4-13v16m4-12v8m4-6v4"/></svg>
+            <textarea id="text" rows="1" maxlength="4000" data-p="ws.say"></textarea>
+            <button class="btn" type="submit">
+              <span class="sr-only" data-s="ws.send"></span>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12 12 4l8 8M12 4v16"/></svg>
+            </button>
+            <button id="browse" type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+k">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM17.5 14v7M14 17.5h7"/></svg>
+              <span data-s="ws.commands"></span>
+            </button>
           </form>
+          <div id="shortcuts"></div>
         </div>
       </div>
     </section>
 
     <section class="screen" id="p-tasks" role="tabpanel" aria-labelledby="t-tasks">
       <h2 data-s="ws.tasks"></h2>
-      <ul class="rows" id="tasks"></ul>
+      <ul class="rows" id="tasks" aria-live="polite"></ul>
+      <button class="btn secondary gap-top" type="button" id="add-task" data-s="ws.addtask"></button>
     </section>
 
     <section class="screen" id="p-studio" role="tabpanel" aria-labelledby="t-studio">
@@ -77,8 +109,30 @@
       <ul class="rows results gap-top" id="doctor"></ul>
     </section>
   </main>
-  <div id="live" class="sr-only" aria-live="polite" role="status"></div>
+  <footer class="status-line">
+    <div class="time"><time id="clock"></time><span id="date"></span></div>
+    <div id="personas" role="group">
+      <button type="button" id="guru" aria-pressed="true" data-s="ws.guru"></button>
+      <button type="button" id="maya" aria-pressed="false" data-s="ws.maya"></button>
+    </div>
+    <span id="voice"></span>
+  </footer>
+  <div id="live" aria-live="polite" role="status"></div>
+  <dialog id="commands" aria-labelledby="commands-title">
+    <form method="dialog">
+      <h2 id="commands-title" data-s="ws.commands"></h2>
+      <button class="icon-button" id="close-commands">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19 19 5"/></svg>
+      </button>
+    </form>
+    <label class="sr-only" for="filter" data-s="ws.filter"></label>
+    <input id="filter" type="search" data-p="ws.filter" autocomplete="off" autofocus>
+    <p class="dim" id="draft-hint"></p>
+    <div id="examples"></div>
+    <p class="dim" id="no-results" data-s="ws.noresults" hidden></p>
+  </dialog>
 </div>
+<script src="ui/signal.js"></script>
 <script src="ui/workspace.js"></script>
 </body>
 </html>

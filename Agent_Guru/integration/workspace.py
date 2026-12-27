@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
@@ -107,8 +108,13 @@ class Workspace:
         self, orchestrator: Any, loop: asyncio.AbstractEventLoop, genesis: Any = None,
         *, privacy: dict[str, PrivacyFlag] | None = None,
     ) -> None:
+        from Agent_Guru.speech.audio.portaudio_lock import PlaybackMeter
+
         self.privacy = privacy
         self.orch = orchestrator
+        self.orch.playback_meter = PlaybackMeter()
+        self.personality = "guru"
+        self.expression_until = 0.0
         self.loop = loop
         self.genesis = genesis
         mic = getattr(orchestrator, "microphone", None)
@@ -124,19 +130,26 @@ class Workspace:
         with self.lock:
             self.seq += 1
             self.orb.apply(topic, data)
-            if topic == "turn.queued":
+            if topic in {"listen.started", "turn.started", "speech.started", "turn.finished"}:
+                self.personality = data.get("personality", self.personality)
+            if topic in {"listen.started", "turn.started"}:
+                self.expression_until = 0.0
+            if topic in {"turn.queued", "turn.queue_changed"}:
                 self.waiting = int(data.get("waiting", 0))
             elif topic == "turn.started":
                 self.waiting = max(0, self.waiting - 1)
                 self.turns.append({"turn": data.get("turn_id"), "source": data.get("source"), "heard": data.get("heard") or "",
+                                   "personality": self.personality,
                                    "said": "", "sources": [], "status": "working"})
             elif topic == "turn.finished":
                 row = next((t for t in reversed(self.turns) if t["turn"] == data.get("source_turn", data.get("turn_id"))), None)
                 if row is None:
                     row = {"turn": data.get("turn_id"), "source": data.get("source"), "status": "working"}
                     self.turns.append(row)
-                row.update(heard=data.get("heard") or row.get("heard", ""), said=data.get("said") or "",
+                row.update(heard=data.get("heard") or row.get("heard", ""), said=data.get("said") or "", personality=self.personality,
                            sources=list(data.get("sources") or []), status=data.get("status") or "answered")
+                if row["said"]:
+                    self.expression_until = time.monotonic() + 8.0
             elif topic == "turn.ended":
                 # turn.finished is not published when a turn fails before its
                 # record is written, and the row would say "Working on it" for
@@ -152,12 +165,32 @@ class Workspace:
 
     # --- reading ------------------------------------------------------------
 
+    def level(self, body: dict[str, Any]) -> tuple[int, Any]:
+        """Keep fast meter polls independent of transcripts and the task list."""
+        with self.lock:
+            level = 0
+            if self.orb.state == "speaking":
+                level = self.orch.playback_meter.level
+            elif self.orb.state == "listening":
+                mic = self._microphone()
+                if mic is not None and not mic.muted:
+                    level = getattr(mic, "command_level", 0)
+            return 200, {"level": level}
+
     def state(self, body: dict[str, Any]) -> tuple[int, Any]:
         mic = self._microphone()
         with self.lock:
-            return 200, {"orb": self.orb.state, "seq": self.seq, "turns": [dict(t) for t in self.turns], "waiting": self.waiting,
-                         "microphone": "none" if mic is None else ("muted" if self.orb.muted else "on"),
-                         "questions": self.orch.pending_questions(), "source": SOURCE}
+            expressive = self.orb.active or time.monotonic() < self.expression_until
+            state = {
+                "orb": self.orb.state, "seq": self.seq, "waiting": self.waiting, "personality": self.personality,
+                "expression": getattr(self.orch, "reply_expression", "neutral") if expressive else "neutral",
+                "microphone": "none" if mic is None else ("muted" if self.orb.muted else "on"),
+                "questions": self.orch.pending_questions(), "source": SOURCE,
+            }
+            # Questions and expressions can expire without a new turn event.
+            if body.get("since") != str(self.seq):
+                state["turns"] = [dict(t) for t in self.turns]
+            return 200, state
 
     def tasks(self, body: dict[str, Any]) -> tuple[int, Any]:
         rows = self.orch._reminders().list_reminders()
@@ -198,18 +231,32 @@ class Workspace:
         return future.result(TURN_RESULT_TIMEOUT_S) if wait else future
 
     def turn(self, body: dict[str, Any]) -> tuple[int, Any]:
-        _expect(body, {"text": str})
+        _expect(body, {"text": str, "personality": str, "question": int})
         text = (body.get("text") or "").strip()
         if not text or len(text) > MAX_TEXT:
             return 400, {"error": f"a message is 1 to {MAX_TEXT} characters"}
-        self._run(self.orch.run_text_turn(text, source=SOURCE)).add_done_callback(lambda f: self._turned_away(text, f))
+        question = body.get("question", 0)
+        if type(question) is not int or question < 0:
+            return 400, {"error": "Invalid question number"}
+        pending = [q["turn"] for q in self.orch.pending_questions() if q["source"] == SOURCE]
+        if pending != ([question] if question else []):
+            return 409, {"error": "That question is no longer waiting."}
+        return self._submit(text, question, body.get("personality", "guru"))
+
+    def _submit(self, text: str, question: int, personality: str) -> tuple[int, Any]:
+        from Agent_Guru.integration.orchestrator import Personality
+
+        if personality not in {"guru", "maya"}:
+            return 400, {"error": "Choose Guru or Maya"}
+        turn = self.orch.run_text_turn(text, personality=Personality(personality), source=SOURCE, expected_question=question)
+        self._run(turn).add_done_callback(lambda f: self._turned_away(text, f))
         return 202, {"accepted": True}
 
     def _turned_away(self, text: str, future: Any) -> None:
         """Show a message the queue refused: it starts no turn, so no event ever names it."""
         result = None if future.cancelled() or future.exception() else future.result()
         status = getattr(result, "error", None)
-        if status in {"busy", "starting"}:
+        if status in {"busy", "starting", "stale"}:
             with self.lock:
                 self.seq += 1
                 self.turns.append({"turn": None, "source": SOURCE, "heard": text, "said": result.llm_response or "",
@@ -222,11 +269,18 @@ class Workspace:
             return 400, {"error": "say yes or no"}
         if body.get("source") != SOURCE:
             return 409, {"error": "that question was asked by voice; answer it by voice"}
-        waiting = [q for q in self.orch.pending_questions() if q["source"] == SOURCE and q["turn"] == body.get("turn")]
-        if not waiting:
+        turn = body.get("turn")
+        if type(turn) is not int or turn <= 0:
+            return 400, {"error": "Invalid question number"}
+        waiting = [q for q in self.orch.pending_questions() if q["source"] == SOURCE and q["turn"] == turn]
+        if len(waiting) != 1:
             return 409, {"error": "that question is no longer waiting"}
-        self._run(self.orch.run_text_turn("yes" if body["yes"] else "no", source=SOURCE))
-        return 202, {"accepted": True}
+        if waiting[0].get("requires_text"):
+            return 409, {"error": "This question needs a typed reply."}
+        with self.lock:
+            persona = next((row["personality"] for row in reversed(self.turns)
+                            if row["turn"] == turn and row["source"] == SOURCE), "guru")
+        return self._submit("yes" if body["yes"] else "no", turn, persona)
 
     def set_mic(self, body: dict[str, Any]) -> tuple[int, Any]:
         _expect(body, {"muted": bool})
@@ -291,6 +345,7 @@ class Workspace:
             return call
 
         table = {("GET", "/api/workspace"): self.state, ("GET", "/api/tasks"): self.tasks,
+                 ("GET", "/api/level"): self.level,
                  ("GET", "/api/settings"): self.settings, ("POST", "/api/turn"): self.turn,
                  ("POST", "/api/answer"): self.answer, ("POST", "/api/mic"): self.set_mic,
                  ("POST", "/api/setting"): self.set_setting, ("POST", "/api/credential"): self.set_credential,

@@ -10,6 +10,25 @@ import datetime
 from .conftest import LLM_ANSWER, WINDOWS_TRANSCRIPT
 
 
+async def test_distress_does_not_replace_an_existing_goal(run_turn, user_memory):
+    goal = await run_turn("I want to learn Spanish.")
+    assert goal.facts["current_goal"] == "learn Spanish"
+
+    turn = await run_turn("I feel sad and I want to cry.")
+    assert user_memory.get("current_goal") == "learn Spanish"
+    assert turn.result.action_result is None
+    assert turn.result.llm_response == LLM_ANSWER
+    assert not turn.web_queries
+
+
+async def test_crisis_guidance_takes_priority_over_saving_a_goal(run_turn):
+    turn = await run_turn("I want to kill myself.")
+    assert "current_goal" not in turn.facts
+    assert turn.result.action_result is None
+    assert "CRITICAL EMOTION" in turn.llm.requests[0].messages[0].content
+    assert not turn.web_queries
+
+
 async def test_a_question_is_answered_not_stored_as_a_goal(run_turn):
     turn = await run_turn(WINDOWS_TRANSCRIPT)
 

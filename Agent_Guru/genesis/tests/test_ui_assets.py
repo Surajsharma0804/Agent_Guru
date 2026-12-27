@@ -21,7 +21,7 @@ def test_the_ui_fits_its_budget_fonts_included():
 
 
 def test_nothing_is_fetched_from_another_host_while_rendering():
-    for name in ("index.html", "workspace.html", "tokens.css", "app.js", "workspace.js", "core.js"):
+    for name in ("index.html", "workspace.html", "tokens.css", "app.js", "workspace.js", "core.js", "signal.js"):
         found = re.findall(r"https?://[^\s\"')]+", _text(name))
         assert found == [], (name, found)  # nosec B101
     assert "@import" not in _text("tokens.css")  # nosec B101
@@ -35,7 +35,7 @@ def test_no_inline_style_or_script_that_the_content_policy_would_block():
 
 
 def test_colours_live_only_in_the_tokens_file():
-    for name in ("index.html", "workspace.html", "app.js", "workspace.js", "core.js"):
+    for name in ("index.html", "workspace.html", "app.js", "workspace.js", "core.js", "signal.js"):
         assert re.findall(r"#[0-9a-fA-F]{6}\b", _text(name)) == [], name  # nosec B101
 
 
@@ -56,7 +56,11 @@ def test_every_string_key_the_page_uses_exists():
     assert all(f"state.{s}" in strings for s in ["not started", *_STATE_AFTER.values()])  # nosec B101
     # Built at run time from the orb state and the tab name.
     assert all(f"ws.orb.{s}" in strings for s in ("idle", "listening", "thinking", "speaking", "muted"))  # nosec B101
-    assert all(f"ws.tab.{s}" in strings for s in ("talk", "tasks", "studio", "control", "doctor"))  # nosec B101
+    for tab in ("talk", "tasks", "studio", "control", "doctor"):
+        assert f"ws.tab.{tab}" in strings and f"ws.compact.{tab}" in strings  # nosec B101
+    for action in ("reminder", "weather", "app", "search", "time", "recall", "remember", "calendar",
+                   "mail", "message", "screen", "sound", "media", "documents", "feedback"):
+        assert f"ws.prompt.{action}" in strings and f"ws.quick.{action}" in strings  # nosec B101
 
 
 def test_the_plan_says_in_plain_words_that_the_microphone_starts_with_the_computer():
@@ -66,7 +70,7 @@ def test_the_plan_says_in_plain_words_that_the_microphone_starts_with_the_comput
 
 
 def test_the_ui_text_has_no_long_dashes():
-    for name in ("index.html", "workspace.html", "strings.en.json", "app.js", "workspace.js", "core.js", "tokens.css"):
+    for name in ("index.html", "workspace.html", "strings.en.json", "app.js", "workspace.js", "core.js", "signal.js", "tokens.css"):
         assert not re.search("[\u2013\u2014]", _text(name)), name  # nosec B101
 
 

@@ -33,7 +33,9 @@ equivalent.
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -57,13 +59,52 @@ def portaudio_in_use() -> Iterator[None]:
         yield
 
 
-def play_and_wait(samples: Any, samplerate: int) -> None:
+class PlaybackMeter:
+    """Only the current clip's coarse levels are shared with the local window."""
+
+    def __init__(self) -> None:
+        self._clip: tuple[float, bytes] | None = None
+
+    def start(self, samples: Any, rate: int) -> None:
+        import numpy as np
+
+        started = time.monotonic()
+        width = max(1, rate // 10)
+        peaks = np.maximum.reduceat(np.abs(samples), np.arange(0, len(samples), width))
+        if peaks.ndim == 2:
+            peaks = peaks.max(axis=1)
+        self._clip = started, np.clip(peaks * 24, 0, 8).astype(np.uint8).tobytes()
+
+    def stop(self) -> None:
+        self._clip = None
+
+    @property
+    def level(self) -> int:
+        clip = self._clip
+        if clip is None:
+            return 0
+        started, peaks = clip
+        index = int((time.monotonic() - started) * 10)
+        return peaks[index] if 0 <= index < len(peaks) else 0
+
+
+def play_and_wait(samples: Any, samplerate: int, *, meter: PlaybackMeter | None = None) -> None:
     """Play *samples* and block until done, safe against microphone recovery."""
     import sounddevice as sd  # type: ignore[import]
 
     with _PORTAUDIO_LOCK:
         sd.play(samples, samplerate=samplerate)
-        sd.wait()
+        try:
+            if meter is not None:
+                try:
+                    meter.start(samples, samplerate)
+                except Exception:
+                    # A display failure must never interrupt or retry audible playback.
+                    logging.getLogger(__name__).warning("Playback level unavailable")
+            sd.wait()
+        finally:
+            if meter is not None:
+                meter.stop()
 
 
 def play_notification(samples: Any, samplerate: int, allowed: Callable[[], bool]) -> Delivery:
