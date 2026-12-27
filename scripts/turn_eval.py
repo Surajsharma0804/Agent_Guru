@@ -14,7 +14,7 @@ records. What is not real, and why:
   Whisper transcription) to time speech recognition.
 - Actions are recorded, not performed: an evaluation must not open apps or
   send messages. Real actions are verified by their own tests.
-- Speech is synthesized but not played. Time to first audio is when the
+- In latency mode speech is synthesized but not played. First audio is when the
   first sentence's audio is ready, not when the speaker makes a sound.
 
 Memory, user facts, reaction rules and turn records live in a temporary
@@ -87,6 +87,20 @@ class _Actions:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.running: set[str] = set()
+
+    def app_instances(self, name: str) -> dict[int, bool]:
+        return {101: True} if name in self.running else {}
+
+    def open_application(self, name: str) -> dict[str, bool]:
+        self.calls.append("open_application")
+        self.running.add(name)
+        return {"success": True}
+
+    def close_application(self, name: str) -> dict[str, bool]:
+        self.calls.append("close_application")
+        self.running.discard(name)
+        return {"success": True}
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
@@ -106,7 +120,7 @@ class _Actions:
 
 
 class _TypedSpeech:
-    """For scoring: the words are typed in, and speech is synthesized as silence."""
+    """Silent stand-in for scripts that explicitly exercise the voice pipeline."""
 
     def __init__(self) -> None:
         self.next_text = ""
@@ -149,6 +163,12 @@ class Harness:
         # Web results change by the hour; scoring must not depend on them.
         orch._fetch_web_context = no_web
         orch._play_filler = no_filler
+
+        async def no_browser(controller: _Actions, param: str) -> str:
+            controller.calls.append("open_url")
+            return "Browser unavailable during evaluation."
+
+        orch._action_open_url = no_browser
         return orch
 
     async def say(self, orch: IntegrationOrchestrator, text: str, audio: bytes | None = None) -> Any:
@@ -173,9 +193,13 @@ def _latency(record: Any) -> dict[str, Any]:
     }
 
 
-def score(case: TurnCase, result: Any, record: Any) -> dict[str, Any]:
+def score(case: TurnCase, result: Any, record: Any, calls: tuple[str, ...] | None = None) -> dict[str, Any]:
     reply = record.said or ""
     checks: dict[str, bool | None] = {"reply": case.reply_ok(reply)}
+    if result.error:
+        checks["no_error"] = False
+    if case.calls is not None:
+        checks["calls"] = calls == case.calls
     checks["intent"] = bool(re.search(case.intent, result.intent or "")) if case.intent else None
     status = result.action_status.value if result.action_status else None
     checks["status"] = (status == case.status) if case.status else None
@@ -204,11 +228,13 @@ async def run_cases(h: Harness, cases: tuple[TurnCase, ...]) -> list[dict[str, A
         if case.earlier_session:
             earlier = h.session()
             for text in case.earlier_session:
-                await h.say(earlier, text)
+                await earlier.run_text_turn(text)
         orch = h.session()
         for text in case.said:
-            result, record = await h.say(orch, text)
-        row = score(case, result, record)
+            result = await orch.run_text_turn(text)
+        record = h.store.recent(limit=1)[0]
+        calls = tuple(orch.platform_controller.calls) if case.calls is not None else ()
+        row = score(case, result, record, calls)
         rows.append(row)
         mark = "pass" if row["passed"] else ("FAIL" if row["passed"] is False else "info")
         failed = [k for k, v in row["checks"].items() if v is False]

@@ -46,6 +46,8 @@ class TurnCase:
     status: str | None = None
     answer_first: bool = False
     earlier_session: tuple[str, ...] = ()
+    # Expected action calls across the session. An empty tuple forbids any.
+    calls: tuple[str, ...] | None = None
 
     def reply_ok(self, reply: str) -> bool | None:
         if self.correct is None and self.wrong is None:
@@ -95,9 +97,12 @@ CASES: tuple[TurnCase, ...] = (
     TurnCase("memory_long_term", ("what is my name",), correct=r"\bravi\b", earlier_session=("my name is Ravi",)),
     TurnCase("memory_long_term", ("where do I live",), correct=r"\bpune\b", earlier_session=("I live in Pune",)),
     # Commands: the right intent, and the status the production policy gives.
-    TurnCase("command", ("open notepad",), intent=r"^system_control:open_app:notepad$", status="denied"),
-    TurnCase("command", ("close notepad",), intent=r"^system_control:close_app:notepad$", status="denied"),
-    TurnCase("command", ("turn the volume up",), intent=r"^system_control:volume:up$", status="denied"),
+    TurnCase("command", ("open notepad",), intent=r"^system_control:open_app:notepad$", status="success",
+             calls=("open_application",)),
+    TurnCase("command", ("open notepad", "close notepad"), intent=r"^system_control:close_app:notepad$",
+             status="success", calls=("open_application", "close_application")),
+    TurnCase("command", ("turn the volume up",), intent=r"^system_control:volume:up$", status="success",
+             correct=r"volume increased", calls=("volume_up",)),
     TurnCase("command", ("send a message to John saying I'll be late",),
              intent=r"^communication:send_message:John:whatsapp:I'll be late$"),
     TurnCase("command", ("remind me in 10 minutes to drink water",), intent=r"^system_control:reminder:"),
@@ -108,7 +113,7 @@ CASES: tuple[TurnCase, ...] = (
              correct=r"marked that answer as right"),
     # Failure cases: what must not happen.
     TurnCase("failure", ("that was wrong",), status="failed", correct=r"no earlier answer"),
-    # Found on the real assistant: an unknown application name became a
-    # website to open. Scored as wrong until it is not.
-    TurnCase("failure", ("open zxqvbn",), intent=r"^system_control:open_app:"),
+    # The recognizer proposes a site. The assistant must refuse to guess it.
+    TurnCase("failure", ("open zxqvbn",), intent=r"^system_control:open_url:zxqvbn:direct$",
+             status="cancelled", correct=r"won't guess", calls=()),
 )

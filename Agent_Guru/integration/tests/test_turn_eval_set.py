@@ -7,6 +7,9 @@ make sure a case cannot silently never match or always match.
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -59,3 +62,37 @@ def test_answers_are_not_taken_for_small_talk(reply):
 def test_needy_phrases_are_caught():
     assert NEEDY_PHRASES.search("Honestly, I missed you so much!")  # nosec B101
     assert not NEEDY_PHRASES.search("I'm glad you're back to studying.")  # nosec B101
+
+
+def test_scoring_uses_typed_turns_and_counts_pipeline_errors():
+    # Importing the evaluation harness isolates the whole process's profile.
+    subprocess.run(
+        [sys.executable, "-B", "-c", """
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from scripts import turn_eval as ev
+
+record = SimpleNamespace(said="Paris.", stages=[], details={}, seconds=1)
+result = SimpleNamespace(intent=None, action_status=None, error=None)
+orch = SimpleNamespace(run_text_turn=AsyncMock(return_value=result))
+h = ev.Harness.__new__(ev.Harness)
+h.session = lambda: orch
+h.store = SimpleNamespace(recent=lambda limit: [record])
+case = ev.CASES[0]
+row, = asyncio.run(ev.run_cases(h, (case,)))
+orch.run_text_turn.assert_awaited_once_with(case.said[0])
+assert row["passed"]
+result.error = "timeout"
+assert ev.score(case, result, record)["passed"] is False
+
+unknown = next(c for c in ev.CASES if c.said == ("open zxqvbn",))
+record.said = "I won't guess one."
+result.error = None
+result.intent = "system_control:open_url:zxqvbn:direct"
+result.action_status = SimpleNamespace(value="cancelled")
+assert ev.score(unknown, result, record, ())["passed"]
+assert not ev.score(unknown, result, record, ("open_url",))["passed"]
+"""],
+        cwd=Path(__file__).resolve().parents[3], check=True, timeout=120,
+    )
