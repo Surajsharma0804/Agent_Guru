@@ -92,6 +92,7 @@ def test_a_call_from_another_origin_is_refused(running, origin):
     status, headers, _ = request(running, "POST", "/api/echo", {"a": 1}, headers={"Origin": origin.format(port=running.port)})
     assert status == 403 and running.calls == []  # nosec B101
     assert "Access-Control-Allow-Origin" not in headers  # nosec B101
+    assert headers.get("Connection") == "close"  # nosec B101
 
 
 def test_a_second_origin_header_is_refused(running):
@@ -115,8 +116,9 @@ def test_a_cors_preflight_is_refused_without_any_allow_header(running):
 
 def test_an_oversized_body_is_refused_before_it_is_read(running):
     big = json.dumps({"pad": "x" * (sv.MAX_BODY + 1)}).encode()
-    status, _, _ = request(running, "POST", "/api/echo", big)
+    status, headers, _ = request(running, "POST", "/api/echo", big)
     assert status == 413 and running.calls == []  # nosec B101
+    assert headers.get("Connection") == "close"  # nosec B101
 
 
 def test_a_body_without_length_or_not_json_is_refused(running):
@@ -144,6 +146,13 @@ def test_unknown_endpoints_and_methods_are_refused(running):
     assert request(running, "GET", "/api/shell")[0] == 404  # nosec B101
     assert request(running, "PUT", "/api/echo", {"a": 1})[0] == 405  # nosec B101
     assert request(running, "POST", "/index.html", {"a": 1})[0] == 405  # nosec B101
+
+
+@pytest.mark.parametrize(("method", "status"), [("PUT", 405), ("PATCH", 405), ("DELETE", 405), ("OPTIONS", 403)])
+def test_refused_methods_close_with_their_body_unprocessed(running, method, status):
+    code, headers, _ = request(running, method, "/api/echo", {"a": 1})
+    assert code == status and running.calls == []  # nosec B101
+    assert headers.get("Connection") == "close"  # nosec B101
 
 
 def test_the_server_stops_when_the_window_closes(running):

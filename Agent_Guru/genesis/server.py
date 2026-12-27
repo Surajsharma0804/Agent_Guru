@@ -31,6 +31,7 @@ import hmac
 import json
 import mimetypes
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -163,6 +164,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -174,7 +177,26 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(data, ensure_ascii=False, default=str).encode("utf-8"), "application/json")
 
     def _refuse(self, refused: Refused) -> None:
+        # A refused request may still have an unread body. It must not be
+        # parsed as the next request on this connection.
+        self.close_connection = True
         self._json(refused.status, {"error": refused.why})
+        if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
+            # On Windows closing with unread bytes can reset the socket before
+            # the client sees the refusal. Finish sending first, then discard
+            # only a bounded amount of input without parsing or dispatching it.
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + 0.25
+                remaining = 2 * MAX_BODY
+                while remaining and (wait := deadline - time.monotonic()) > 0:
+                    self.connection.settimeout(wait)
+                    chunk = self.rfile.read1(min(8192, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (ConnectionError, TimeoutError):
+                return
 
     def _body(self) -> dict[str, Any]:
         length = self.headers.get("Content-Length")
@@ -240,9 +262,9 @@ class _Handler(BaseHTTPRequestHandler):
         # A cross-origin preflight. Answering it with any Allow-* header would
         # open the API to that origin; refusing it keeps the browser from
         # sending the real request at all.
-        self._json(HTTPStatus.FORBIDDEN, {"error": "cross-origin requests are not accepted"})
+        self._refuse(Refused(HTTPStatus.FORBIDDEN, "cross-origin requests are not accepted"))
 
     def do_PUT(self) -> None:  # noqa: N802
-        self._json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "not allowed"})
+        self._refuse(Refused(HTTPStatus.METHOD_NOT_ALLOWED, "not allowed"))
 
     do_DELETE = do_PATCH = do_PUT  # noqa: N815
