@@ -31,9 +31,7 @@ Design Decisions:
 Performance Characteristics:
     - Time Complexity: O(1) store, O(n) recall/search over stored interactions
     - Space Complexity: O(n) where n = number of stored interactions
-    - Latency: <100ms per operation on desktop (real embedding generation adds
-      ~20-200ms to store_interaction() depending on CPU/GPU - see
-      Agent_Guru/reasoning/memory/embedding.py's documented latency budget)
+    - Desktop writes commit the turn before indexing it for semantic search.
 
 Author: Agent Guru Team
 Date: 2026-03-20
@@ -127,6 +125,9 @@ def _get_real_embedder() -> Any:
 
 PERSONALITIES = ("GURU", "MAYA")
 
+# An empty JSON vector marks an unfinished index. NULL belongs to legacy rows.
+_PENDING_EMBEDDING = "[]"
+
 # ---------------------------------------------------------------------------
 # What search() returns
 # ---------------------------------------------------------------------------
@@ -217,10 +218,6 @@ class _Interaction:
         self.user_message = user_message
         self.ai_message = ai_message
         self.timestamp: float = timestamp if timestamp is not None else time.time()
-        # embedding is passed in when loading a row that already has one
-        # persisted (see _initialize_desktop's warm-cache load) so it is
-        # computed once at write time, never recomputed on every startup.
-        # Only compute fresh here for a brand-new interaction.
         self.embedding: list[float] = (
             embedding if embedding is not None else _embed_text(user_message + " " + ai_message)
         )
@@ -468,6 +465,9 @@ class MemoryManager:
 
         # SQLite connection (desktop only, None on mobile / when aiosqlite missing)
         self._db: Any = None
+        self._desktop_lock = asyncio.Lock()
+        self._pending: dict[int, tuple[_Interaction, asyncio.Event | None]] = {}
+        self._index_task: asyncio.Task[None] | None = None
 
         # Resolved database path (set during _initialize_desktop)
         self._db_path: Path | None = None
@@ -487,13 +487,15 @@ class MemoryManager:
             ``True`` on success, ``False`` on failure.
 
         """
-        if self._initialized:
+        if self._initialized and not _is_desktop(self._platform):
             logger.debug("MemoryManager already initialized")
             return True
 
         try:
             if _is_desktop(self._platform):
-                await self._initialize_desktop()
+                async with self._desktop_lock:
+                    if not self._initialized:
+                        await self._initialize_desktop()
             elif self._platform == "android":
                 await self._initialize_android()
             elif self._platform == "ios":
@@ -586,11 +588,12 @@ class MemoryManager:
         )
 
         try:
-            # BUG FIX (Round 19): compute the embedding via the async,
-            # executor-backed wrapper instead of letting _Interaction's
-            # constructor call the (blocking) real embedder synchronously
-            # on the event loop - see _embed_text_async()'s docstring.
-            embedding = await _embed_text_async(user_message + " " + ai_message)
+            # Loading the encoder can outlast the entire turn's write budget.
+            # SQLite can recover a pending vector, but cannot recover a lost turn.
+            db = self._db
+            if db is None and self._db_path is not None:
+                return False
+            embedding = [] if db is not None else await _embed_text_async(user_message + " " + ai_message)
             interaction = _Interaction(
                 personality=personality,
                 user_message=user_message,
@@ -599,7 +602,17 @@ class MemoryManager:
             )
 
             if _is_desktop(self._platform):
-                return await self._store_desktop(interaction)
+                async with self._desktop_lock:
+                    if self._db is not db:
+                        return False
+                    # SQLite can commit even if the caller is cancelled. Keep
+                    # the cache update inside the same shutdown boundary.
+                    save = asyncio.create_task(self._store_desktop(interaction))
+                    try:
+                        return await asyncio.shield(save)
+                    except asyncio.CancelledError:
+                        await asyncio.gather(save, return_exceptions=True)
+                        raise
             if self._platform == "android":
                 return await self._store_android(interaction)
             if self._platform == "ios":
@@ -854,7 +867,9 @@ class MemoryManager:
         self._db_path = self._resolve_db_path()
         logger.info("Desktop: opening SQLite database at %s", self._db_path)
 
-        self._db = await _aiosqlite.connect(str(self._db_path))
+        # Each insert and index update is an independent atomic statement.
+        # A background update must never commit another turn's transaction.
+        self._db = await _aiosqlite.connect(str(self._db_path), isolation_level=None)
         # Enable WAL mode for concurrent readers
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.execute("PRAGMA synchronous=NORMAL")
@@ -876,17 +891,14 @@ class MemoryManager:
         )
         await self._db.commit()
 
-        # Warm in-memory cache from the last 500 rows per personality.
-        # embedding is persisted (see _store_desktop) so it is computed once,
-        # at write time - NOT recomputed here on every startup. A row written
-        # before this column existed has embedding=NULL; for those legacy
-        # rows we explicitly use the cheap stub (never the real embedder) so
-        # a database with hundreds of old rows can't turn a warm-cache load
-        # into a multi-minute startup stall. See _stub_embed()'s docstring.
+        # Legacy rows keep their cheap fallback. Only interrupted writes
+        # explicitly marked as pending need the encoder on restart.
+        self._pending.clear()
         loaded: dict[str, list[_Interaction]] = {p: [] for p in PERSONALITIES}
+        older: dict[str, tuple[float, int]] = {}
         for personality in PERSONALITIES:
             async with self._db.execute(
-                "SELECT personality, user_message, ai_message, timestamp, embedding "
+                "SELECT personality, user_message, ai_message, timestamp, embedding, id "
                 "FROM interactions WHERE personality=? "
                 "ORDER BY timestamp DESC, id DESC "
                 "LIMIT 500",
@@ -913,9 +925,19 @@ class MemoryManager:
                     embedding=embedding,
                 )
                 loaded[personality].append(interaction)
+                if stored_embedding_json == _PENDING_EMBEDDING:
+                    self._pending[row[5]] = (interaction, asyncio.Event())
+
+            # An interrupted backlog may extend beyond the semantic cache.
+            if len(rows) == 500:
+                older[personality] = (rows[-1][3], rows[-1][5])
 
         # Appending to the previous cache would duplicate results when a manager reopens.
         self._store = loaded
+        if older:
+            self._index_task = asyncio.create_task(self._resume_older(older))
+        else:
+            self._start_indexing()
         total = sum(len(v) for v in self._store.values())
         logger.info("Desktop: loaded %d interactions from SQLite cache", total)
 
@@ -938,12 +960,82 @@ class MemoryManager:
 
     async def _shutdown_desktop(self) -> None:
         """Shut down desktop storage and close the SQLite connection."""
-        if self._db is not None:
-            await self._db.close()
-            self._db = None
-            logger.info("Desktop: SQLite connection closed (%s)", self._db_path)
-        else:
-            logger.info("Desktop: MemoryManager shut down (in-memory mode)")
+        async with self._desktop_lock:
+            if self._index_task is not None:
+                self._index_task.cancel()
+                await asyncio.gather(self._index_task, return_exceptions=True)
+                self._index_task = None
+            for _, done in self._pending.values():
+                if done is not None:
+                    done.set()
+            self._pending.clear()
+            if self._db is not None:
+                await self._db.close()
+                self._db = None
+                logger.info("Desktop: SQLite connection closed (%s)", self._db_path)
+
+    def _start_indexing(self) -> None:
+        if self._pending and (self._index_task is None or self._index_task.done()):
+            self._index_task = asyncio.create_task(self._index_pending())
+
+    async def _resume_older(self, boundaries: dict[str, tuple[float, int]]) -> None:
+        """Page through interrupted older turns without loading the archive at startup."""
+        for personality, boundary in boundaries.items():
+            last_id = 0
+            while True:
+                await self._index_pending()
+                try:
+                    rows = await self._db.execute_fetchall(
+                        "SELECT id, user_message, ai_message, timestamp FROM interactions "
+                        "WHERE id>? AND personality=? AND embedding=? AND (timestamp, id) < (?, ?) "
+                        "ORDER BY id LIMIT 64",
+                        (last_id, personality, _PENDING_EMBEDDING, *boundary),
+                    )
+                except Exception as exc:
+                    logger.warning("Memory index recovery failed (%s). Will retry on restart.", type(exc).__name__)
+                    break
+                if not rows:
+                    break
+                for last_id, user, reply, timestamp in rows:
+                    item = _Interaction(personality, user, reply, timestamp, embedding=[])
+                    self._pending.setdefault(last_id, (item, None))
+                    await self._index_pending()
+        # A new save can arrive during the final SQLite read.
+        await self._index_pending()
+
+    async def _index_pending(self) -> None:
+        """Finish committed turns serially. Failed updates remain retryable on restart."""
+        while self._pending:
+            row_id = next(iter(self._pending))
+            item, done = self._pending[row_id]
+            try:
+                vector = await _embed_text_async(item.user_message + " " + item.ai_message)
+                if not vector:
+                    raise ValueError("Empty embedding")
+                identity = (row_id, item.personality, item.user_message, item.ai_message, item.timestamp)
+                async with self._db.execute(
+                    "UPDATE interactions SET embedding=? WHERE embedding=? "
+                    "AND id=? AND personality=? AND user_message=? AND ai_message=? AND timestamp=?",
+                    (json.dumps(vector, allow_nan=False), _PENDING_EMBEDDING, *identity),
+                ) as cursor:
+                    updated = cursor.rowcount
+                if updated:
+                    item.embedding = vector
+                else:
+                    # Another manager can finish the same pending row first.
+                    # Only accept its result if this is still the same turn.
+                    rows = await self._db.execute_fetchall(
+                        "SELECT embedding FROM interactions WHERE id=? AND personality=? "
+                        "AND user_message=? AND ai_message=? AND timestamp=?", identity,
+                    )
+                    if rows and rows[0][0]:
+                        item.embedding = json.loads(rows[0][0])
+            except Exception as exc:
+                logger.warning("Memory indexing failed (%s). Will retry on restart.", type(exc).__name__)
+            finally:
+                del self._pending[row_id]
+                if done is not None:
+                    done.set()
 
     async def _store_desktop(self, interaction: _Interaction) -> bool:
         """Persist interaction to SQLite and update in-memory cache.
@@ -965,7 +1057,7 @@ class MemoryManager:
             self._store[interaction.personality].append(interaction)
             return True
 
-        await self._db.execute(
+        cursor = await self._db.execute(
             "INSERT INTO interactions "
             "(personality, user_message, ai_message, timestamp, embedding) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -974,23 +1066,25 @@ class MemoryManager:
                 interaction.user_message,
                 interaction.ai_message,
                 interaction.timestamp,
-                json.dumps(interaction.embedding),
+                _PENDING_EMBEDDING,
             ),
         )
-        await self._db.commit()
         self._store[interaction.personality].append(interaction)
+        self._pending[cursor.lastrowid] = (interaction, asyncio.Event())
+        self._start_indexing()
         return True
 
     async def _recall_desktop(self, personality: str, limit: int) -> list[dict[str, Any]]:
         """Recall the *limit* most-recent interactions from SQLite (or cache)."""
         if self._db is not None:
-            async with self._db.execute(
+            # Complete each read in one SQLite worker call. A write queued
+            # between execute and fetch can inherit a stale WAL snapshot.
+            rows = await self._db.execute_fetchall(
                 "SELECT personality, user_message, ai_message, timestamp "
                 "FROM interactions WHERE personality=? "
                 "ORDER BY timestamp DESC, id DESC LIMIT ?",
                 (personality, limit),
-            ) as cursor:
-                rows = await cursor.fetchall()
+            )
             return [
                 {"personality": r[0], "user_message": r[1], "ai_message": r[2], "timestamp": r[3]}
                 for r in rows
@@ -1009,8 +1103,27 @@ class MemoryManager:
         min_similarity: float,
     ) -> list[dict[str, Any]]:
         """Semantic search against the in-memory cache (real or stub embeddings)."""
-        # NOTE: real FTS would use SQLite FTS5 or a vector extension.
-        # The embedding search runs in-memory (cache already warmed at init).
+        # Desktop search uses only the history loaded at initialization.
+        # Avoid loading the encoder on the first question in an empty profile.
+        if self.interaction_count(personality) == 0:
+            return []
+        # Exact turns already in the prompt are excluded from recall even
+        # when their embeddings are still being computed.
+        if known:
+            known_pairs = set(known)
+            histories = (self._store[personality],) if personality is not None else self._store.values()
+            if all(
+                (item.user_message, item.ai_message) in known_pairs
+                for history in histories
+                for item in history
+            ):
+                return []
+        # Indexing is FIFO. Wait only through the last relevant cached turn
+        # already queued, without cancelling shared work on a search timeout.
+        for item, done in reversed(self._pending.values()):
+            if done is not None and (personality is None or item.personality == personality):
+                await done.wait()
+                break
         # BUG FIX (Round 19): the query is now embedded with the same
         # dispatcher (_embed_text_async, real embedder when available) used
         # to embed stored interactions - see _semantic_search_in_memory()'s
@@ -1212,6 +1325,7 @@ class MemoryManager:
             for items in self._store.values():
                 candidates.extend(items)
 
+        candidates = [item for item in candidates if item.embedding]
         if not candidates:
             return []
 

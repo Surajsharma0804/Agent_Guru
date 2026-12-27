@@ -42,6 +42,24 @@ def _at(similarity: float, axis: int = 1) -> list[float]:
 QUERY = _at(1.0)
 
 
+async def test_empty_history_does_not_start_the_encoder(tmp_path, monkeypatch):
+    monkeypatch.setattr(MemoryManager, "_resolve_db_path", staticmethod(lambda: tmp_path / "empty.db"))
+    calls = []
+
+    async def embed(text):
+        calls.append(text)
+        return QUERY
+
+    monkeypatch.setattr(memory_manager, "_embed_text_async", embed)
+    manager = MemoryManager(platform_override="windows")
+    try:
+        assert await manager.initialize()
+        assert await manager.search("What is my favourite colour?") == []
+        assert calls == []
+    finally:
+        await manager.shutdown()
+
+
 @pytest.fixture
 async def history(tmp_path, monkeypatch):
     path = tmp_path / "history.db"
