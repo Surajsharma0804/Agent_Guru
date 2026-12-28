@@ -84,13 +84,15 @@ def _patched_download(
         f"taggers/{info_or_id}" if "tagger" in info_or_id else f"corpora/{info_or_id}",
     ):
         return True  # Already exists, skip download
+    if _downloads_disabled():
+        return False
     return _original_download(
         info_or_id,
         download_dir,
         quiet=True,
         force=force,
-        prefix=prefix,
-        halt_on_error=False,
+        prefix="[nltk_data] " if prefix is None else prefix,
+        halt_on_error=halt_on_error,
         raise_on_error=False,
     )
 
@@ -209,25 +211,29 @@ class DataAugmenter:
 
     def __init__(self) -> None:
         """Initialize augmenters."""
-        # Download NLTK data ONCE (not every time)
+        missing = set()
         if not DataAugmenter._nltk_initialized:
-            import nltk  # type: ignore[import-untyped]
-
             for resource in (
-                "taggers/averaged_perceptron_tagger",
+                "taggers/averaged_perceptron_tagger_eng",
                 "corpora/wordnet",
                 "corpora/omw-1.4",
             ):
-                if not _nltk_resource_present(resource):
-                    nltk.download(resource.split("/", 1)[1], quiet=True)
-            DataAugmenter._nltk_initialized = True
+                if _nltk_resource_present(resource):
+                    continue
+                if not nltk.download(resource.split("/", 1)[1], quiet=True):
+                    missing.add(resource)
+            DataAugmenter._nltk_initialized = not missing
 
         # Lazy import to avoid NLTK download loop on module load
         import nlpaug.augmenter.sentence as nas  # type: ignore[import-untyped]
         import nlpaug.augmenter.word as naw  # type: ignore[import-untyped]
 
-        # Synonym replacement
-        self.synonym_aug = naw.SynonymAug(aug_src="wordnet", aug_max=3)
+        # English synonyms do not require the multilingual WordNet extension.
+        if missing - {"corpora/omw-1.4"}:
+            _logger.warning("Skipping synonym augmentation. Missing NLTK data: %s", sorted(missing))
+            self.synonym_aug = None
+        else:
+            self.synonym_aug = naw.SynonymAug(aug_src="wordnet", aug_max=3)
 
         # Contextual word embeddings (BERT-based).
         #
@@ -254,8 +260,7 @@ class DataAugmenter:
         if skip_downloads:
             _logger.info(
                 "AGENT_GURU_NO_DOWNLOAD is set; skipping the contextual and "
-                "back-translation augmenters (both fetch model weights). "
-                "Synonym augmentation still runs.",
+                "back-translation augmenters (both fetch model weights).",
             )
             self.context_aug = None
             self.back_translation_aug = None
@@ -301,14 +306,15 @@ class DataAugmenter:
         augmented.append(text)
 
         # Synonym replacement
-        try:
-            aug_text = self.synonym_aug.augment(text)
-            if isinstance(aug_text, list):
-                augmented.extend(aug_text[:num_augmentations])
-            else:
-                augmented.append(aug_text)
-        except Exception as exc:
-            _logger.debug("Synonym augmentation skipped: %s", exc)
+        if self.synonym_aug is not None:
+            try:
+                aug_text = self.synonym_aug.augment(text)
+                if isinstance(aug_text, list):
+                    augmented.extend(aug_text[:num_augmentations])
+                else:
+                    augmented.append(aug_text)
+            except Exception as exc:
+                _logger.debug("Synonym augmentation skipped: %s", exc)
 
         # Contextual embeddings
         try:

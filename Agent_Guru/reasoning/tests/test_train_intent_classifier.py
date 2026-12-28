@@ -1573,6 +1573,52 @@ class TestIntentClassifierModuleAdversarialTraining:
 class TestDataAugmenterNLTKInitialization:
     """Test DataAugmenter NLTK initialization edge cases."""
 
+    def test_download_error_returns_failure(self, monkeypatch):
+        from nltk.downloader import Downloader, ErrorMessage
+
+        from Agent_Guru.reasoning.scripts import train_intent_classifier as training
+
+        monkeypatch.delenv("AGENT_GURU_NO_DOWNLOAD", raising=False)
+        monkeypatch.setattr(training, "_nltk_resource_present", lambda resource: False)
+        downloader = Downloader()
+        monkeypatch.setattr(downloader, "incr_download", Mock(return_value=[ErrorMessage(None, "offline")]))
+        monkeypatch.setattr(training, "_original_download", downloader.download)
+
+        assert training.nltk.download("wordnet", quiet=True) is False
+
+    def test_missing_wordnet_offline_preserves_text_and_recovers(self, monkeypatch):
+        from Agent_Guru.reasoning.scripts import train_intent_classifier as training
+
+        monkeypatch.setenv("AGENT_GURU_NO_DOWNLOAD", "1")
+        monkeypatch.setattr(DataAugmenter, "_nltk_initialized", False)
+        present = Mock(return_value=False)
+        monkeypatch.setattr(training, "_nltk_resource_present", present)
+        server = Mock(return_value=False)
+        monkeypatch.setattr(training, "_original_download", server)
+        with patch("nlpaug.augmenter.word.SynonymAug") as synonyms:
+            original = "play music"
+            assert DataAugmenter().augment(original) == [original]
+            synonyms.assert_not_called()
+
+            present.return_value = True
+            synonyms.return_value.augment.return_value = ["play tunes"]
+            assert DataAugmenter().augment(original) == [original, "play tunes"]
+            server.assert_not_called()
+
+    def test_english_synonyms_use_current_tagger_without_multilingual_data(self, monkeypatch):
+        from Agent_Guru.reasoning.scripts import train_intent_classifier as training
+
+        monkeypatch.setenv("AGENT_GURU_NO_DOWNLOAD", "1")
+        monkeypatch.setattr(DataAugmenter, "_nltk_initialized", False)
+        cached = {"taggers/averaged_perceptron_tagger_eng", "corpora/wordnet"}
+        monkeypatch.setattr(training, "_nltk_resource_present", cached.__contains__)
+        with patch.object(training, "_original_download", return_value=False) as server, patch(
+            "nlpaug.augmenter.word.SynonymAug",
+        ) as synonyms:
+            synonyms.return_value.augment.return_value = ["play tunes"]
+            assert DataAugmenter().augment("play music") == ["play music", "play tunes"]
+            server.assert_not_called()
+
     @patch("Agent_Guru.reasoning.scripts.train_intent_classifier.DataAugmenter._nltk_initialized", False)
     @patch("Agent_Guru.reasoning.scripts.train_intent_classifier.nltk.data.find")
     @patch("Agent_Guru.reasoning.scripts.train_intent_classifier.nltk.download")
