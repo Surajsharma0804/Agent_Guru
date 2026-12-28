@@ -29,3 +29,20 @@ __all__ = [
     "OllamaProviderConfig",
     "ProviderConfig",
 ]
+
+
+def cloud_sdk_available(name: str) -> bool:
+    """Resolve the legacy availability flags only when a caller reads one."""
+    if name == "OPENAI_AVAILABLE":
+        sdk = "openai"
+    elif name == "ANTHROPIC_AVAILABLE":
+        sdk = "anthropic"
+    else:
+        raise AttributeError(name)
+
+    # A discoverable SDK can still fail to import if a dependency is missing.
+    try:
+        __import__(sdk)
+    except ImportError:
+        return False
+    return True

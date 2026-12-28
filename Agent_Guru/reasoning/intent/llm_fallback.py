@@ -34,10 +34,10 @@ import asyncio
 import functools
 import json
 import logging
+import sys
 import time
 from dataclasses import dataclass, field
 from importlib import import_module
-from importlib.util import find_spec
 from types import ModuleType
 from typing import Any
 
@@ -49,14 +49,14 @@ from Agent_Guru.reasoning.llm.generation import (
     ollama_model,
     ollama_options,
 )
+from Agent_Guru.reasoning.llm.providers import cloud_sdk_available
 from Agent_Guru.reasoning.llm.timeouts import intent_timeout
 from Agent_Guru.reasoning.models.intent import Entity
 
 logger = logging.getLogger(__name__)
 
 # Local turns should not pay for either cloud SDK at startup.
-OPENAI_AVAILABLE = find_spec("openai") is not None
-ANTHROPIC_AVAILABLE = find_spec("anthropic") is not None
+__getattr__ = cloud_sdk_available
 openai: ModuleType | None = None
 anthropic: ModuleType | None = None
 
@@ -272,10 +272,10 @@ Classify the following input:"""
         if self.config.provider == "ollama":
             # Ollama uses requests library (no special client needed)
             pass
-        elif self.config.provider == "openai" and not OPENAI_AVAILABLE:
+        elif self.config.provider == "openai" and not sys.modules[__name__].OPENAI_AVAILABLE:
             msg = "OpenAI client not available. Install with: pip install openai"
             raise RuntimeError(msg)
-        elif self.config.provider == "anthropic" and not ANTHROPIC_AVAILABLE:
+        elif self.config.provider == "anthropic" and not sys.modules[__name__].ANTHROPIC_AVAILABLE:
             msg = "Anthropic client not available. Install with: pip install anthropic"
             raise RuntimeError(
                 msg,

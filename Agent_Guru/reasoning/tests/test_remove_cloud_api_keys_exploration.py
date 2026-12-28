@@ -232,12 +232,25 @@ def test_default_install_imports_without_the_cloud_sdks() -> None:
             real_import(module)
 
         from Agent_Guru.reasoning.intent.llm_fallback import (
+            ANTHROPIC_AVAILABLE,
             OPENAI_AVAILABLE,
+            LLMFallbackClassifier,
             LLMFallbackConfig,
         )
+        from Agent_Guru.reasoning.knowledge import synthesizer
 
         assert LLMFallbackConfig().provider == "ollama", "default is not local"
         assert OPENAI_AVAILABLE is False, "OPENAI_AVAILABLE true without the SDK"
+        assert ANTHROPIC_AVAILABLE is False
+        assert synthesizer.OPENAI_AVAILABLE is False
+        assert synthesizer.ANTHROPIC_AVAILABLE is False
+        for provider in BLOCKED:
+            try:
+                LLMFallbackClassifier(LLMFallbackConfig(provider=provider, api_key="test"))
+            except RuntimeError as exc:
+                assert "client not available" in str(exc)
+            else:
+                raise AssertionError(f"{provider} initialized without its SDK")
         print("OK")
         """,
     )

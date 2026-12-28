@@ -46,16 +46,17 @@ import asyncio
 import json
 import logging
 import re
+import sys
 import time
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from importlib import import_module
-from importlib.util import find_spec
 from types import ModuleType
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
+from Agent_Guru.reasoning.llm.providers import cloud_sdk_available
 from Agent_Guru.reasoning.memory_retriever import MemoryRetriever
 from Agent_Guru.reasoning.models.knowledge import (
     KnowledgeAnswer,
@@ -68,8 +69,7 @@ from Agent_Guru.reasoning.models.memory import Memory, MemoryType
 # Set up logger for audit logging
 logger = logging.getLogger(__name__)
 
-OPENAI_AVAILABLE = find_spec("openai") is not None
-ANTHROPIC_AVAILABLE = find_spec("anthropic") is not None
+__getattr__ = cloud_sdk_available
 openai: ModuleType | None = None
 anthropic: ModuleType | None = None
 
@@ -1504,7 +1504,7 @@ class KnowledgeSynthesizer:
         """
         global openai, anthropic
         if self.llm_provider == "openai":
-            if not OPENAI_AVAILABLE:
+            if not sys.modules[__name__].OPENAI_AVAILABLE:
                 msg = "OpenAI client not available. Install with: pip install openai"
                 raise RuntimeError(msg)
             # The SDK's defaults are a 600 s read timeout and 2 retries; the
@@ -1518,7 +1518,7 @@ class KnowledgeSynthesizer:
                 max_retries=0,
             )
         elif self.llm_provider == "anthropic":
-            if not ANTHROPIC_AVAILABLE:
+            if not sys.modules[__name__].ANTHROPIC_AVAILABLE:
                 msg = "Anthropic client not available. Install with: pip install anthropic"
                 raise RuntimeError(
                     msg,
